@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { api, attach } from './sandbox.ts'
+import { api, attach, openDetails, showView } from './sandbox.ts'
 
 type Fallback = { backend: string; model?: string | null }
 type Bot = { backend: string; fallbacks: Fallback[]; threadAgent: Fallback | null; threadFallbacks: Fallback[] | null }
@@ -18,9 +18,7 @@ test("Advisor mode sets the threads' own agent and fallbacks, keeps them, and tu
     const saved = async () => (await api<{ bot: Bot }>(page, 'updateBot', { id: bot.id })).bot
 
     await page.locator('.roster-row', { hasText: name }).click()
-    await page.getByRole('button', { name: `${name}, view details` }).click()
-    const panel = page.locator('.details-panel')
-    await panel.getByRole('tab', { name: 'Settings' }).click()
+    const panel = await openDetails(page, 'Settings')
     const advisor = panel.getByRole('switch').filter({ hasText: 'Advisor mode' })
     const threadsAgent = panel.getByText("Threads' agent", { exact: true }).locator('..')
     await expect(advisor).toHaveAttribute('aria-checked', 'false')
@@ -31,10 +29,10 @@ test("Advisor mode sets the threads' own agent and fallbacks, keeps them, and tu
     await expect.poll(async () => (await saved()).threadAgent?.backend).toBe('kimi')
     expect((await saved()).threadFallbacks?.map((f) => f.backend)).toEqual(['codex'])
 
-    // Another agent for the threads, picked in place; the chat keeps its own.
-    await threadsAgent.locator('.agent-picker-summary').click()
-    await threadsAgent.locator('.agent-picker-choice').first().click()
-    await threadsAgent.locator('.agent-picker-item[aria-pressed="false"]').first().click()
+    // Another agent for the threads, from the model panel's rail; the chat keeps its own.
+    await threadsAgent.locator('.model-picker-field').click()
+    await page.locator('.model-picker .model-picker-agent[aria-pressed="false"]:not(.model-picker-add)').first().click()
+    await page.keyboard.press('Escape')
     await expect.poll(async () => (await saved()).threadAgent?.backend).not.toBe('kimi')
     const picked = await saved()
     expect([picked.backend, picked.fallbacks.map((f) => f.backend)]).toEqual(['kimi', ['codex']])
@@ -43,13 +41,15 @@ test("Advisor mode sets the threads' own agent and fallbacks, keeps them, and tu
     const before = picked.threadFallbacks?.length ?? 0
     await panel.getByRole('button', { name: 'Add fallback' }).last().click()
     await expect.poll(async () => (await saved()).threadFallbacks?.length).toBe(before + 1)
+    // The new step opens its model panel over the page; it closes as any panel does.
+    await page.keyboard.press('Escape')
     const kept = await saved()
     expect(kept.fallbacks.map((f) => f.backend)).toEqual(['codex'])
 
     // Opened again, the form shows what was kept.
-    await panel.getByRole('tab', { name: 'Details' }).click()
+    await showView(panel, 'Details')
     await expect(advisor).toHaveCount(0)
-    await panel.getByRole('tab', { name: 'Settings' }).click()
+    await showView(panel, 'Settings')
     await expect(advisor).toHaveAttribute('aria-checked', 'true')
     await expect(threadsAgent).toBeVisible()
     expect((await saved()).threadAgent).toEqual(kept.threadAgent)

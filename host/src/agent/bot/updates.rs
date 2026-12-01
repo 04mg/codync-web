@@ -32,6 +32,7 @@ impl Actor {
                 self.conn = None;
                 // The in-flight prompt request resolves with an error; finish_turn reports it with this output.
                 self.exit_tail = Some(tail);
+                self.background_lost();
             }
             Some(Incoming::Update(update)) => {
                 if !self.on_session_wide(&update)
@@ -53,13 +54,14 @@ impl Actor {
     }
 
     /// Any session's update, turn or not, about the agent rather than a reply: an option or mode the agent changed
-    /// itself, or its commands. Returns whether it was one.
+    /// itself, its commands, or work it runs in the background. Returns whether it was one.
     pub(super) fn on_session_wide(&mut self, update: &Update) -> bool {
         let sid = update.session.as_deref();
         match (&update.event, sid) {
             (Event::ConfigOptions(options), Some(sid)) => self.note_options(sid, options, Listing::Update),
             (Event::ModeChanged { mode }, Some(sid)) => self.note_current_mode(sid, mode.as_deref()),
             (Event::Commands(commands), _) => self.note_commands(commands),
+            (Event::Task(task), sid) => self.on_task(task.clone(), sid),
             _ => return false,
         }
         true
@@ -79,7 +81,9 @@ impl Actor {
         let turn = self.turn.unwrap_or(0);
         match event {
             Event::Text { text, notice } => {
-                if let Some(error) = super::pi_tools::turn_error_text(&self.cfg.backend, notice.as_deref(), &text) {
+                if let Some(error) =
+                    codync_agent::pi::turn_error_text(crate::agent::APP, &self.cfg.backend, notice.as_deref(), &text)
+                {
                     self.agent_error = Some(error.to_owned());
                     return;
                 }
@@ -156,7 +160,7 @@ impl Actor {
                 }
             }
             Event::Plan { entries } => {
-                let data = json!({"entries": entries, "author": self.cfg.id});
+                let data = json!({"entries": entries, "author": self.author()});
                 match &self.plan_entry {
                     Some(id) => {
                         self.hub.set_entry(id, &data);
@@ -193,6 +197,8 @@ impl Actor {
         merge_tool_content(&mut detail, tool.content.as_deref());
         let data = json!({
             "title": title,
+            // The call it asks for: once allowed, its tool entry holds what it returned.
+            "toolCallId": tool.id,
             "toolKind": tool.kind.as_deref().unwrap_or("other"),
             "command": permission.command,
             "detail": detail["output"],
@@ -263,10 +269,12 @@ impl Actor {
         push::notify(
             &self.hub,
             &target,
-            (!self.cfg.is_thread()).then_some(self.cfg.id.as_str()),
+            // A group reply thread's card is its bot's, who asks in the room.
+            (!self.cfg.in_box()).then_some(self.author()),
             &format!("{} needs you", self.cfg.name),
             title,
             AlertKind::NeedsInput,
+            None,
         );
     }
 
@@ -322,7 +330,7 @@ impl Actor {
                 "send_message isn't available in a bot request: your final reply goes to the requesting bot, so put your answer there {LATER}"
             );
         }
-        if self.active_group.is_some() || self.in_routine() {
+        if self.active_group.is_some() || self.in_routine() || self.active_workflow.is_some() {
             anyhow::bail!("send_message isn't available in this turn: write your answer as your reply {LATER}");
         }
         self.close_seg();
@@ -348,7 +356,7 @@ impl Actor {
         anyhow::ensure!(!self.stop_requested, "the user stopped you: send nothing until they write again");
         data["author"] = self.cfg.id.as_str().into();
         self.add_between_turns(EntryKind::Agent, &data).ok_or_else(|| anyhow::anyhow!("couldn't save the message"))?;
-        push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done);
+        push::notify(&self.hub, &self.cfg, None, &self.cfg.name, text, AlertKind::Done, None);
         Ok(())
     }
 
@@ -358,12 +366,12 @@ impl Actor {
             anyhow::bail!("no turn is running");
         }
         let target = match (&self.active_group, self.turn_entries.last()) {
-            (Some(g), _) => crate::chat::reactions::in_room(&self.hub, &g.lane, &self.cfg.id, to, g.shown)?,
+            (Some(g), _) => crate::chat::reactions::in_room(&self.hub, &g.lane, self.cfg.owner(), to, g.shown)?,
             (None, Some(id)) => id.clone(),
             (None, None) => anyhow::bail!("react works only on a message you're answering in a chat or a group chat"),
         };
         let in_chat = self.active_group.is_none();
-        if crate::chat::reactions::reacted_lately(&self.hub, &self.lane, &self.cfg.id, &target)? {
+        if crate::chat::reactions::reacted_lately(&self.hub, &self.lane, self.cfg.owner(), &target)? {
             if in_chat {
                 self.reacted = Reacted::Refused;
                 self.last_text = None;
@@ -373,7 +381,7 @@ impl Actor {
                  needs no words, end your turn by replying exactly \"(pass)\"; don't tell the user about this."
             );
         }
-        self.hub.bot_react(&target, &self.cfg.id, emoji)?;
+        self.hub.bot_react(&target, self.author(), emoji)?;
         if in_chat {
             self.reacted = Reacted::With(emoji.trim().to_owned());
             self.last_text = None;
@@ -411,13 +419,14 @@ impl Actor {
 
     /// Persists streamed text at most every 300 ms (or immediately with `force`).
     pub(super) fn flush(&mut self, force: bool) {
+        let author = self.author().to_owned();
         if let Seg::Open { kind, entry_id, buf, flushed, dirty } = &mut self.seg
             && *dirty
             && (force || flushed.elapsed() >= Duration::from_millis(300))
         {
             let data = match kind {
-                SegKind::Text => json!({"text": buf, "final": false, "author": self.cfg.id}),
-                SegKind::Thought => json!({"text": buf, "author": self.cfg.id}),
+                SegKind::Text => json!({"text": buf, "final": false, "author": author}),
+                SegKind::Thought => json!({"text": buf, "author": author}),
             };
             self.hub.set_entry(entry_id, &data);
             *flushed = Instant::now();
@@ -426,8 +435,25 @@ impl Actor {
     }
 
     pub(super) fn close_seg(&mut self) {
+        self.end_seg(true);
+    }
+
+    /// Closes the open segment. `mid_turn`: more of the turn may follow, so a message that answers the bot's question
+    /// isn't the turn's report; at the turn's end (`close_attempt`) it stands as that too, the turn's last text.
+    pub(super) fn end_seg(&mut self, mid_turn: bool) {
         self.flush(true);
-        self.seg = Seg::None;
+        let text = match std::mem::replace(&mut self.seg, Seg::None) {
+            Seg::Open { kind: SegKind::Text, entry_id, buf, .. } if !buf.trim().is_empty() => Some((entry_id, buf)),
+            _ => None,
+        };
+        // A thread's message that answers its bot's question (`ask_task`) goes to the bot, not into its report.
+        if let Some((entry_id, text)) = text
+            && crate::chat::work::ask::answered(&self.hub, &self.cfg, &text)
+            && mid_turn
+            && self.last_text.as_deref() == Some(entry_id.as_str())
+        {
+            self.last_text = None;
+        }
     }
 }
 

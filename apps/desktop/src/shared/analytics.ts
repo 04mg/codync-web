@@ -10,6 +10,8 @@ export type Screen =
   | 'trace'
   | 'bot_details'
   | 'bot_computer'
+  | 'bot_browser'
+  | 'side_chat'
   | 'memory'
   | 'routines'
   | 'marketplace'
@@ -25,9 +27,13 @@ export type Screen =
   | 'remote_screen'
   | 'thread'
   | 'all_work'
+  | 'workflows'
+  | 'workflow'
+  | 'workflowRun'
+  | 'workflowEditor'
 
 /** Outbound links, by what they lead to. */
-export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command' | 'whats_new_film'
+export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command' | 'whats_new_film' | 'pull_request'
 
 /** What was done in the full-size picture viewer. */
 export type ImageAction = 'zoom' | 'copy_image' | 'copy_name' | 'download'
@@ -81,6 +87,8 @@ export type AnalyticsEvent =
       /** Gemini's Google Search was on; `searches`: answers with its suggestions (never the query). */
       google_search?: true; searches?: number }
   | { event: 'window_recovery'; outcome: WindowRecoveryOutcome }
+  /** A disconnected SSH computer's connection attempt reached a step it no longer shows. */
+  | { event: 'ssh_step_after_disconnect' }
   | { event: 'reach_account_answered'; outcome: ReachOutcome; error?: ClaimFailure }
   | { event: 'continued_without_account' }
   | { event: 'join_offer_answered'; outcome: 'added' | 'kept_out' | 'failed' }
@@ -94,6 +102,10 @@ export type AnalyticsEvent =
   | { event: 'kofi_invite_shown'; ask: number }
   | { event: 'kofi_invite_answered'; ask: number; opened: boolean }
   | { event: 'whats_new_shown' }
+  | { event: 'panel_split'; on: boolean }
+  | { event: 'panel_maximized'; on: boolean }
+  | { event: 'preview_opened'; from: 'address' | 'dev_server' }
+  | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
   | { event: 'desktop_notifications_set'; on: boolean }
   | { event: 'desktop_notification_opened'; kind: AlertAnalyticsKind }
 

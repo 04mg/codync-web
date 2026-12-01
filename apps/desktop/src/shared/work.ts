@@ -3,6 +3,7 @@
 // the tasks. A thread is where a task is worked, with its own session (`threads.ts` reads its transcript).
 
 import { fill } from './fill.ts'
+import { normalizePullRequest, type PullRequest } from './pull-request.ts'
 import type { Entry } from './models'
 import { isTold } from './threads.ts'
 
@@ -16,6 +17,13 @@ const WAITS: readonly string[] = ['next', 'behind', 'after', 'usage'] satisfies 
 export const MAX_THREADS = 6
 /** How many a bot runs at once unless the user changed it: what a client counts with when the host names none. */
 export const DEFAULT_THREADS = 3
+/** A bot's `maxThreads`: 1 to 6, `unlimited` (`null` from a host with `hello.unlimitedThreads`), or null from a host
+ * before the box. */
+export type MaxThreads = number | 'unlimited' | null
+/** The editor's stepper runs 1 to 6, then Unlimited one step past (a draft's `null`) on a host that has it. */
+export const UNLIMITED_STEP = MAX_THREADS + 1
+export const threadsStep = (draft: number | null) => draft ?? UNLIMITED_STEP
+export const threadsOfStep = (step: number) => (step > MAX_THREADS ? null : step)
 
 /** Why a task waits: a thread to come free, tasks ahead of it, the task it follows, or the agent's usage limit. */
 export interface WorkWait {
@@ -54,17 +62,78 @@ export interface WorkTask {
   worktree: { branch: string; path: string } | null
   /** The folder its thread works in (the worktree's, for one in a worktree); null until a thread took it. */
   folder: string | null
+  /** `folder` is the one Codync made for a thread without a bot, shown as "Own folder"; false from an older host. */
+  ownFolder: boolean
   /** Its thread takes the user's messages, as the host says: the bot's own task whose thread still exists. */
   talk: boolean
+  /** The agent a thread the user started runs on, where it isn't its bot's (always without a bot). */
+  agent: string | null
   /** Its thread takes files with the user's messages too; false from a host before them, where its box has no +. */
   talkFiles: boolean
-  /** It takes one of the bot's seats, as the host says (one waiting on the user gives its seat up); null from an older
+  /** It takes one of the bot's seats, as the host says (a thread the user started takes none); null from an older
    * host, where every live task takes one. */
   seat: boolean | null
+  /** The agent its thread runs on now, or ran on last (a backend id); null before a thread took it, and from an older host. */
+  runsOn: string | null
+  /** The outside app that started it over MCP (the name the user gave it); null for any other, and from an older host. */
+  startedBy?: string | null
+  /** What its thread's agent runs in the background (a command, a workflow, a monitor), oldest first: the task waits
+   * on it. Empty from an older host, and for an agent that doesn't say. */
+  background: BackgroundTask[]
+  /** The pull request its thread is tied to, as its host last looked it up; null for none, and from an older host. */
+  pr: PullRequest | null
+  /** The model its thread runs on with that model's settings (for a waiting task, the one it will start on), which
+   * `setThreadModel` switches; undefined from a host before it (`hello.threadModel`). */
+  model?: ThreadModel
+  /** Its agent's login profile; undefined for the default login, and from an older host. */
+  loginProfile?: string
+}
+
+/** A model with that model's settings, as a thread runs on it; `id` null for the agent's default. */
+export interface ThreadModel {
+  id: string | null
+  options: Record<string, string>
+}
+
+/** A piece of work a thread's agent reports running in the background. */
+export interface BackgroundTask {
+  id: string
+  /** What the agent calls it: a workflow's name, a command's description. */
+  name: string
+  /** What it does now, when the agent says (a workflow's phase and agent). */
+  activity: string | null
+  startedAt: number
+}
+
+/** "Started by <app> (MCP)" for a thread an outside app started, else null. */
+export const startedByLine = (task: WorkTask, tr: Translate): string | null =>
+  task.startedBy ? tr('Started by {name} (MCP)').replace('{name}', task.startedBy) : null
+
+/** The agent a task's thread runs on, or will: its own, else the one it was started on, else its bot's (none for the
+ * box of threads without a bot). */
+export const agentOf = (task: WorkTask, bot: { backend: string; plain?: boolean }) =>
+  task.runsOn ?? task.agent ?? (bot.plain ? null : bot.backend)
+
+export type ThreadPlace = 'here' | 'worktree'
+
+/** What a thread the user starts changes from its bot's setup, for its own task (`startThread`'s `setup`): the folder
+ * it works in, its model with that model's settings, and how it is approved. What it leaves out is the bot's. */
+export interface ThreadSetup {
+  /** The agent: a thread without a bot names it. */
+  backend?: string
+  /** The agent's login profile, `''` its default login; left out, the bot's. */
+  loginProfile?: string
+  cwd?: string
+  /** In a git project: its own worktree or the project itself; left out, the bot's worktree mode decides. */
+  place?: ThreadPlace
+  model?: ThreadModel
+  approval?: { permission: string; mode: string | null }
+  /** A thread opened beside a workflow to build it by talking: its workflow tools reach that one only. */
+  workflow?: string
 }
 
 type Translate = (text: string) => string
-type Raw = Partial<Omit<WorkTask, 'wait' | 'source' | 'worktree'>> & { worktree?: { branch?: string; path?: string } | null } & { wait?: Partial<WorkWait> | null; source?: { kind?: string; id?: string | null } | null }
+type Raw = Partial<Omit<WorkTask, 'wait' | 'source' | 'worktree' | 'startedBy' | 'background' | 'model' | 'pr'>> & { startedBy?: { label?: string } | null } & { background?: unknown; model?: unknown; pr?: unknown } & { worktree?: { branch?: string; path?: string } | null } & { wait?: Partial<WorkWait> | null; source?: { kind?: string; id?: string | null } | null }
 
 /** `bot.work`; a host from before the box sends none, and the feature doesn't show. A task in a status this app
  * doesn't know is left out. */
@@ -88,20 +157,80 @@ export function normalizeWork(raw: unknown): WorkTask[] {
           worktree: t.worktree?.branch ? { branch: t.worktree.branch, path: t.worktree.path ?? '' } : null,
           source: t.source?.kind === 'routine' || t.source?.kind === 'request' ? { kind: t.source.kind, id: t.source.id ?? null } : null,
           folder: t.folder || null,
+          ownFolder: t.ownFolder === true,
           talk: t.talk ?? false,
+          agent: typeof t.agent === 'string' ? t.agent : null,
           talkFiles: t.talkFiles ?? false,
           seat: typeof t.seat === 'boolean' ? t.seat : null,
+          runsOn: typeof t.runsOn === 'string' && t.runsOn ? t.runsOn : null,
+          ...(typeof t.startedBy?.label === 'string' && t.startedBy.label ? { startedBy: t.startedBy.label } : {}),
+          background: normalizeBackground(t.background),
+          pr: normalizePullRequest(t.pr),
+          // Both left out when the host doesn't send them, as from a host before `hello.threadModel`.
+          ...(t.model && typeof t.model === 'object' ? { model: normalizeModel(t.model) } : {}),
+          ...(typeof t.loginProfile === 'string' && t.loginProfile ? { loginProfile: t.loginProfile } : {}),
         }]
       : [],
   )
 }
 
-/** `bot.maxThreads`, within 1 to 6; null from a host before the box. */
-export const normalizeMaxThreads = (raw: unknown): number | null =>
-  typeof raw === 'number' ? Math.min(MAX_THREADS, Math.max(1, Math.round(raw))) : null
+/** A work row's `model`, a setting that isn't text left out. */
+function normalizeModel(raw: object): ThreadModel {
+  const { id, options } = raw as { id?: unknown; options?: unknown }
+  const entries = options && typeof options === 'object' ? Object.entries(options).filter((e): e is [string, string] => typeof e[1] === 'string') : []
+  return { id: typeof id === 'string' && id ? id : null, options: Object.fromEntries(entries) }
+}
+
+function normalizeBackground(raw: unknown): BackgroundTask[] {
+  if (!Array.isArray(raw)) return []
+  return (raw as (Partial<BackgroundTask> | null)[]).flatMap((t) =>
+    t && typeof t.id === 'string'
+      ? [{
+          id: t.id,
+          name: t.name ?? '',
+          activity: t.activity || null,
+          startedAt: t.startedAt ?? 0,
+        }]
+      : [],
+  )
+}
+
+/** The capsule over a thread's message box while its agent runs work in the background: what the one piece does, or
+ * the names of several, since the oldest began. Null while nothing runs there. */
+export function backgroundLabel(task: WorkTask): { text: string; since: number } | null {
+  const [first] = task.background
+  if (!first) return null
+  const text = task.background.length === 1
+    ? [first.name, first.activity].filter(Boolean).join(' · ')
+    : task.background.map((t) => t.name).join(', ')
+  return { text, since: first.startedAt }
+}
+
+/** `bot.maxThreads`, within 1 to 6, or `unlimited` for `null`; null from a host before the box (no field). */
+export const normalizeMaxThreads = (raw: unknown): MaxThreads =>
+  raw === null ? 'unlimited' : typeof raw === 'number' ? Math.min(MAX_THREADS, Math.max(1, Math.round(raw))) : null
+
+/** `maxThreads` as the host sends it, which `normalizeMaxThreads` reads back: null for `unlimited`, no field for none. */
+export const wireMaxThreads = (maxThreads: MaxThreads) => (maxThreads === 'unlimited' ? null : (maxThreads ?? undefined))
 
 /** A thread has it: working, or waiting on the user's approval. */
 export const isLive = (task: WorkTask) => task.status === 'working' || task.status === 'needsYou'
+
+/** How the Threads page groups what doesn't need the user: under the folder (or routine) it works for, under its
+ * bot, under its computer, or not at all. */
+export type ThreadGrouping = 'folder' | 'bot' | 'computer' | 'none'
+
+/** How the Threads list orders its rows inside each group: working ones first (`status`), and by when each last moved
+ * (`active`: ended, else started, else added) instead of when it was added. Both can be on. */
+export interface ThreadSort {
+  status?: boolean
+  active?: boolean
+}
+
+/** Where a thread stands in a list sorted by status: working, then waiting for a thread, then the ended ones. */
+const threadRank = (status: WorkStatus) => (status === 'working' ? 0 : status === 'waiting' ? 1 : 2)
+/** When a thread last moved: it ended, else it started, else it was added. */
+const lastActive = (t: WorkTask) => t.endedAt ?? t.startedAt ?? t.createdAt
 
 /** It takes one of the bot's seats (`maxThreads`): the host's word, else a live task. */
 export const takesSeat = (task: WorkTask) => task.seat ?? isLive(task)
@@ -109,11 +238,75 @@ export const takesSeat = (task: WorkTask) => task.seat ?? isLive(task)
 /** Still in the box's hands: a thread has it, or it waits for one. */
 export const isOpen = (task: WorkTask) => isLive(task) || task.status === 'waiting'
 
-/** All bots' work in one view: the bots of `roster` (as its rows are on screen) that have a live or waiting task, in that order, and how many
- * tasks are worked on in all (the count on the view's button). */
-export function allWork<T extends { bot: { work: WorkTask[] } }>(roster: T[]): { bots: T[]; working: number } {
-  const bots = roster.filter((r) => r.bot.work.some(isOpen))
-  return { bots, working: bots.reduce((sum, r) => sum + r.bot.work.filter((t) => t.status === 'working').length, 0) }
+export interface ThreadRowOf<T> {
+  of: T
+  task: WorkTask
+}
+
+/** The one Threads group of every thread that works in a folder Codync made for it (`ownFolder`): titled "Own folder",
+ * a phrase the view looks up. */
+export const OWN_FOLDER_GROUP = 'folder:own'
+
+/** The one Threads group, by bot, of every computer's threads without a bot (`plain`): titled "No bot", a phrase the
+ * view looks up. */
+export const NO_BOT_GROUP = 'bot:plain'
+
+/** One group of the Threads page: a folder a thread works in outside its bot's own, a routine's runs, a bot, or a
+ * computer. */
+export interface ThreadGroup<T> {
+  key: string
+  kind: 'folder' | 'routine' | 'bot' | 'computer'
+  /** The folder's last name, the routine's, the bot's or the computer's. */
+  title: string
+  rows: ThreadRowOf<T>[]
+}
+
+/**
+ * All bots' work as the Threads page lists it, newest first (or as `sort` says, inside each group): what needs the user on top, then the groups `grouping`
+ * makes (a folder a thread works in outside its bot's own, a worktree of it being the bot's; a routine's runs; or a
+ * group per bot, in `roster`'s order, which is the bot list's; or a group per computer, `computerOf` naming it, in
+ * the order the computers come), then the rest. `keyOf` tells the bots apart. `working` is how many tasks are worked on in all (the count on the rail's Threads).
+ */
+export function threadSections<T extends { bot: { work: WorkTask[]; name: string; cwd?: string; plain?: boolean } }>(roster: T[], grouping: ThreadGrouping, keyOf: (of: T) => string, computerOf: (of: T) => string = () => '', sort: ThreadSort = {}): {
+  needsYou: ThreadRowOf<T>[]
+  groups: ThreadGroup<T>[]
+  recent: ThreadRowOf<T>[]
+  working: number
+} {
+  // Every computer's box of threads without a bot shares one group.
+  const botKey = (of: T) => (of.bot.plain ? NO_BOT_GROUP : `bot:${keyOf(of)}`)
+  const time = sort.active ? lastActive : (t: WorkTask) => t.createdAt
+  const newest = (a: ThreadRowOf<T>, b: ThreadRowOf<T>) =>
+    (sort.status ? threadRank(a.task.status) - threadRank(b.task.status) : 0) || time(b.task) - time(a.task)
+  const rows = roster.flatMap((of) => of.bot.work.map((task) => ({ of, task })))
+  const needsYou = rows.filter((r) => r.task.status === 'needsYou').sort(newest)
+  const rest = rows.filter((r) => r.task.status !== 'needsYou').sort(newest)
+  const groups = new Map<string, ThreadGroup<T>>()
+  const recent: ThreadRowOf<T>[] = []
+  for (const row of rest) {
+    const { of, task } = row
+    const path = wherePath(task)
+    const group: Omit<ThreadGroup<T>, 'rows'> | null =
+      grouping === 'bot' ? { key: botKey(of), kind: 'bot', title: of.bot.plain ? 'No bot' : of.bot.name }
+      : grouping === 'computer' ? { key: `computer:${computerOf(of)}`, kind: 'computer', title: computerOf(of) }
+      : grouping === 'none' ? null
+      : task.source?.kind === 'routine' ? { key: `routine:${keyOf(of)}:${task.source.id ?? task.title}`, kind: 'routine', title: task.title }
+      : task.ownFolder ? { key: OWN_FOLDER_GROUP, kind: 'folder', title: 'Own folder' }
+      : path && !task.worktree && path !== of.bot.cwd ? { key: `folder:${path}`, kind: 'folder', title: path.split(/[\\/]/).filter(Boolean).pop() ?? path }
+      : null
+    if (!group) recent.push(row)
+    else (groups.get(group.key) ?? groups.set(group.key, { ...group, rows: [] }).get(group.key)!).rows.push(row)
+  }
+  // A bot's group keeps the bot list's order, a computer's the computers'; the others come newest first, as their rows do.
+  const ordered = grouping === 'bot' ? roster.map(botKey) : grouping === 'computer' ? roster.map((of) => `computer:${computerOf(of)}`) : null
+  const byBot = ordered ? [...new Set(ordered)].flatMap((key) => groups.get(key) ?? []) : [...groups.values()]
+  return { needsYou, groups: byBot, recent, working: rows.filter((r) => r.task.status === 'working').length }
+}
+
+/** Where a bot stands in a list sorted by status: it needs the user, it works, it has work in the background, the rest. */
+export function rosterRank(bot: { status: string; activity: string; work: WorkTask[] }): number {
+  const kind = rosterLine(bot, (text) => text)?.kind
+  return kind === 'needsYou' ? 0 : kind === 'working' ? 1 : kind === 'work' ? 2 : 3
 }
 
 /** How a bot stands outside its chat, as the host says it (`bot.outside`); null from a host before it. */
@@ -145,10 +338,11 @@ export function worksOutside(bot: { status: string; outside: OutsideStatus | nul
 export interface WorkSections {
   /** The threads that run now: tasks that need the user, then the working ones. */
   threads: WorkTask[]
-  /** The seats taken (the heading's `2` of `2 / 3`): a thread waiting on the user takes none. */
+  /** The seats taken (the heading's `2` of `2 / 3`), as the host says: a thread the user started takes none. */
   inUse: number
-  /** The most threads allowed (the heading's `3` of `2 / 3`; `2 / 1` right after the ceiling was lowered). */
-  atOnce: number
+  /** The most threads allowed (the heading's `3` of `2 / 3`; `2 / 1` right after the ceiling was lowered); null with
+   * no ceiling (`2 / ∞`, no Free rows). */
+  atOnce: number | null
   /** The threads not in use, a `Free` row each. */
   free: number
   /** The event box, what waits for a thread: waiting tasks in the order they will be taken. */
@@ -157,16 +351,16 @@ export interface WorkSections {
   recent: WorkTask[]
 }
 
-export function workSections(work: WorkTask[], maxThreads: number | null): WorkSections {
+export function workSections(work: WorkTask[], maxThreads: MaxThreads): WorkSections {
   const of = (status: WorkStatus) => work.filter((t) => t.status === status)
   const threads = [...of('needsYou'), ...of('working')]
-  const atOnce = maxThreads ?? DEFAULT_THREADS
+  const atOnce = maxThreads === 'unlimited' ? null : (maxThreads ?? DEFAULT_THREADS)
   const inUse = work.filter(takesSeat).length
   return {
     threads,
     inUse,
     atOnce,
-    free: Math.max(0, atOnce - inUse),
+    free: atOnce === null ? 0 : Math.max(0, atOnce - inUse),
     box: of('waiting'),
     recent: work.filter((t) => t.status === 'done' || t.status === 'failed' || t.status === 'stopped'),
   }
@@ -262,7 +456,7 @@ export function waitText(task: WorkTask, tr: Translate): string {
   }
 }
 
-/** A task's second line: why it waits, what its thread does, or how it ended (a failed or stopped one says why). */
+/** How a task stands, beside its title: why it waits, what its thread does, or how it ended (a failed or stopped one says why). */
 export function taskLine(task: WorkTask, tr: Translate): string {
   switch (task.status) {
     case 'waiting':
@@ -281,16 +475,17 @@ export function taskLine(task: WorkTask, tr: Translate): string {
  * answer already. A routine's task runs the routine again. */
 export const canRetry = (task: WorkTask) => (task.status === 'failed' || task.status === 'stopped') && task.source?.kind !== 'request'
 
-/** A thread has it and it may give way to a task that cuts in: only work the bot added. A routine's run or another
- * bot's request is stopped, never set aside. */
-export const givesWay = (task: WorkTask) => isLive(task) && task.source === null
+/** A thread has it and it may give way to a task that cuts in: only work the bot added that holds a seat. A routine's
+ * run or another bot's request is stopped, never set aside, and a thread the user started (no seat) never gives way. */
+export const givesWay = (task: WorkTask) => isLive(task) && task.source === null && task.seat !== false
 
 /** Every seat is taken, so the task first in line can only start now if a thread gives way, and one may. Not one that
  * follows unfinished work or waits for usage: a freed thread wouldn't start it. */
-export function canCutIn(work: WorkTask[], maxThreads: number | null): boolean {
+export function canCutIn(work: WorkTask[], maxThreads: MaxThreads): boolean {
   const first = work.find((t) => t.status === 'waiting')
   const held = first?.wait?.kind === 'after' || first?.wait?.kind === 'usage'
-  return !!first && !held && work.some(givesWay) && work.filter(takesSeat).length >= (maxThreads ?? DEFAULT_THREADS)
+  const full = maxThreads !== 'unlimited' && work.filter(takesSeat).length >= (maxThreads ?? DEFAULT_THREADS)
+  return !!first && !held && work.some(givesWay) && full
 }
 
 /** A card of a thread's waiting in the chat for the user: an approval, a choice, or a sign-in its agent needs. */
@@ -331,50 +526,6 @@ export function pendingAsks(entries: Entry[], tr: Translate): Map<string, string
   return new Map([...pendingCards(entries)].map(([task, e]) => [task, ask(e)]))
 }
 
-/** An entry of a thread that it shows as the chat's message bubble: a final reply (text, a file, an artifact card), as
- * the chat tells them apart. What it says on the way is a step. */
-export const isThreadMessage = (e: Entry) => e.kind === 'agent' && e.data.final === true
-
-/** One quiet line of a thread for what it put in the bot's chat. */
-export interface SharedLine {
-  symbol: string
-  text: string
-}
-
-/** What the chat entry `e` a thread put in the bot's chat (a card, its agent's sign-in card, a file, a voice note, an
- * artifact) says in that thread: one line with a symbol, where the entry itself stays in the chat, which the
- * line opens. Null for anything else. */
-export function sharedLine(e: Entry, tr: Translate): SharedLine | null {
-  const d = e.data
-  const line = (symbol: string, key: string, values: Record<string, string> = {}) => ({ symbol, text: fill(tr(key), values) })
-  // A sign-in reads as its card does: the needs-you row's words while it waits, then the card's own.
-  const request = d.connectionRequest
-  if (request?.kind === 'agent') {
-    if (request.status === 'pending') return line('hand.raised', 'Needs {agent} sign-in', { agent: String(request.title ?? '') })
-    return request.status === 'ready' ? line('checkmark', 'Signed in') : line('xmark', 'Cancelled')
-  }
-  if (e.kind === 'permission') {
-    const title = d.title ?? ''
-    if (d.status === 'pending') return line('hand.raised', 'Waiting for your approval: {title}', { title })
-    if (d.status !== 'answered') return line('clock', 'Not answered: {text}', { text: title })
-    const chosen = d.options?.find((o) => o.optionId === d.selected)
-    if (chosen?.kind.startsWith('allow')) return line('checkmark', 'Approved: {title}', { title })
-    if (chosen?.kind.startsWith('reject')) return line('xmark', 'Denied: {title}', { title })
-    return line('checkmark', 'Answered: {choice}', { choice: chosen?.name ?? d.selected ?? '' })
-  }
-  if (d.decision) {
-    const question = d.question ?? ''
-    if (d.status === 'pending') return line('hand.raised', 'Asked: {question}', { question })
-    if (d.status === 'answered') return line('checkmark', 'Answered: {choice}', { choice: d.selected ?? '' })
-    return line('clock', 'Not answered: {text}', { text: question })
-  }
-  if (e.kind !== 'agent') return null
-  if (d.artifact) return line('doc.richtext', 'Made an artifact: {title}', { title: d.artifact.title })
-  if (d.voiceNote) return line('waveform', 'Sent a voice note')
-  if (d.files?.length) return line('doc', 'Sent a file: {name}', { name: d.files.map((f) => f.name).join(', ') })
-  return null
-}
-
 /** Why a thread that takes no message is read only, as a catalog key: its result has an owner already. Null for an
  * task that takes messages, and for the bot's own (nothing to explain). */
 export function readOnlyReason(task: Pick<WorkTask, 'talk' | 'source'>): string | null {
@@ -389,16 +540,17 @@ export function readOnlyReason(task: Pick<WorkTask, 'talk' | 'source'>): string 
   }
 }
 
-/** Where a task's thread works, in one quiet line. */
+/** Where a task's thread works, in one quiet line; `own`'s text is a phrase to look up. */
 export interface WhereLine {
-  kind: 'folder' | 'branch'
+  kind: 'folder' | 'branch' | 'own'
   text: string
 }
 
-/** The branch when the task has a worktree of its own, else its folder with the home folder as `~`. Null for a task
- * no thread has taken. */
-export function whereLine(task: Pick<WorkTask, 'folder' | 'worktree'>, home: string): WhereLine | null {
+/** The branch when the task has a worktree of its own, else its folder with the home folder as `~` ("Own folder" for
+ * the one Codync made for it). Null for a task no thread has taken. */
+export function whereLine(task: Pick<WorkTask, 'folder' | 'worktree' | 'ownFolder'>, home: string): WhereLine | null {
   if (task.worktree) return { kind: 'branch', text: task.worktree.branch }
+  if (task.folder && task.ownFolder) return { kind: 'own', text: 'Own folder' }
   return task.folder ? { kind: 'folder', text: homeRelative(task.folder, home) } : null
 }
 
@@ -423,7 +575,7 @@ export function gitState(bot: { gitRepo: boolean; gitInstalled: boolean }): GitS
 
 /** A thread's transcript as its panel shows it: what the host told the thread first (`told`, folded at the top), then
  * the rest in order, without the messages the user took back. What the thread `threadId` put in the bot's `chat` (a
- * file, a voice note, an artifact, a card, answered or not) joins the rest where it came, each a `sharedLine`. */
+ * file, a voice note, an artifact, a card, answered or not) joins the rest where it came. */
 export function threadEntries(entries: Entry[], chat: Entry[] = [], threadId = ''): { told: Entry | null; rest: Entry[] } {
   const shown = entries.filter((e) => !e.data.removed)
   const told = shown.find(isTold) ?? null

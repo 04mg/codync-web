@@ -12,6 +12,8 @@ struct ComputerSection: View {
     let move: (ComputerID, Int) -> Void
     /// This computer's own Extensions; nil while it can't be reached.
     let extensions: (() -> Void)?
+    /// This computer's workflows; nil while it is offline or the host has no workflows.
+    let workflows: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -38,6 +40,7 @@ struct ComputerSection: View {
         .accessibilityActions {
             Button(L10n.tr("Move up")) { move(store.computer.id, -1) }
             Button(L10n.tr("Move down")) { move(store.computer.id, 1) }
+            if let workflows { Button(L10n.tr("Workflows"), action: workflows) }
             if let extensions { Button(L10n.tr("Extensions"), action: extensions) }
         }
     }
@@ -59,14 +62,31 @@ struct ComputerSection: View {
             if store.connection == .online {
                 RouteIcon(route: store.hostRoute, cloud: store.computer.cloud).font(.footnote).foregroundStyle(Palette.tertiary)
             }
-            Image(systemName: "chevron.down")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Palette.tertiary)
-                .rotationEffect(.degrees(collapsed ? -90 : 0))
-                // A finger-sized target: the heading's tap folds, and this spot is where it's aimed.
-                .frame(width: 40, height: 40)
-                .contentShape(Rectangle())
-                .accessibilityHidden(true)
+            // A button of its own, not only the heading's tap: beside the Workflows button, a plain tap gesture loses
+            // to that button's touch area, which reaches past its frame, so a tap on the chevron's right half opened Workflows.
+            Button(action: toggle) {
+                Image(systemName: "chevron.down")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Palette.tertiary)
+                    .rotationEffect(.degrees(collapsed ? -90 : 0))
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityHidden(true)
+            if let workflows {
+                Button(action: workflows) {
+                    Image("workflow")
+                        .resizable()
+                        .frame(width: 17, height: 17)
+                        .foregroundStyle(Palette.secondary)
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.tr("Workflows"))
+                .help(L10n.tr("Workflows"))
+            }
             if let extensions {
                 // After the chevron, as on the desktop; the glyph is light like it, the target finger-sized.
                 Button(action: extensions) {

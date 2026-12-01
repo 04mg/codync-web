@@ -1,5 +1,6 @@
 //! Starting a turn and wrapping it up: final reply, notices, the reply to a requesting bot or room, alerts and memory.
 
+use super::background_work::Left;
 use super::sign_in::Held;
 use super::{Actor, Conn, Done, HostTurn, Instructions, NoticeStyle, Queued, Reacted, Seg};
 use crate::analytics::{self, TurnEnd, TurnOutcome, TurnSource};
@@ -22,20 +23,28 @@ const PROFILE_AGAIN: &str = "Your context was summarized. This is your full, cur
 impl Actor {
     /// This session's frozen instructions (reads memory files when re-rendering).
     pub(super) async fn snapshot(&self, session: &str) -> Result<Snapshot> {
-        let (hub, cfg, session) = (self.hub.clone(), self.cfg.as_owner(), session.to_owned());
+        let (hub, cfg, session) = (self.hub.clone(), self.cfg.clone(), session.to_owned());
         tokio::task::spawn_blocking(move || context::resolve(&hub.store, &cfg, &session)).await?
     }
 
     /// The prompt for `text` in session `sid`: what the agent should hear first (its profile, a handoff, a memory
     /// change) and after (a profile update, how to share files).
     async fn compose(&mut self, sid: &str, text: &str) -> Result<String> {
+        // An agent on its own (`BotConfig::plain`) hears the user's words alone, after what a new session carries in
+        // (a recap after a switch of model or agent).
+        if self.cfg.plain {
+            self.session_fresh = false;
+            return Ok(match self.relay.carried.take() {
+                Some(carried) => format!("{carried}\n\n{text}"),
+                None => text.to_owned(),
+            });
+        }
         let instructions = self.conn.as_ref().map_or(Instructions::FirstMessage, Conn::instructions);
         let mut snapshot = self.snapshot(sid).await?;
-        // Sessions whose frozen instructions predate send_file, artifacts or follow-ups hear about them each turn.
-        let remind_files = !snapshot.system.contains("send_file");
-        let remind_artifacts = !snapshot.system.contains("publish_artifact");
-        let remind_follow_ups = !snapshot.system.contains("follow_up");
-        let briefed_on_threads = snapshot.system.contains("add_task");
+        // A thread's instructions are its own (`context::render`): most reminders are for a bot's own sessions.
+        let own_chat = self.in_own_chat() && self.active_workflow.is_none() && !self.cfg.is_thread();
+        let known = codync_agent::backends::harness(&self.cfg.backend).is_some();
+        let reminders = reminders(&snapshot.system, own_chat, known);
         let mut prompt = text.to_owned();
         // The user's handoff first, then what the fallback chain carries in.
         for first in [self.relay.carried.take(), self.handoff.take()].into_iter().flatten() {
@@ -47,7 +56,10 @@ impl Actor {
             // The instructions reaching the agent now hold memory as it was when they were rendered.
             memory::opened(&self.hub.store, self.cfg.owner(), sid, &snapshot.memory)?;
         }
-        if let Some((notice, revision)) = memory::change_notice(&self.hub.store, &self.cfg.as_owner(), sid) {
+        // A thread on a handed-out task holds neither memory nor who the bot is in its instructions, so no change to
+        // them is news.
+        let as_bot = context::as_bot(&self.cfg, &self.task_source);
+        if as_bot && let Some((notice, revision)) = memory::change_notice(&self.hub.store, &self.cfg.as_owner(), sid) {
             prompt = format!("{notice}\n\n{prompt}");
             self.turn_memory_revision = revision;
         }
@@ -63,28 +75,16 @@ impl Actor {
             snapshot.announced = snapshot.system_identity.clone();
             prompt = format!("<bot-profile>\n{PROFILE_AGAIN}\n\n{}\n</bot-profile>\n\n{prompt}", snapshot.system);
         }
-        if let Some((update, identity)) = context::profile_update(&self.hub.store, &snapshot, &self.cfg.as_owner()) {
+        if as_bot && let Some((update, identity)) = context::profile_update(&self.hub.store, &snapshot, &self.cfg) {
             prompt = format!("{prompt}\n\n{update}");
             self.announce = Some((snapshot, identity));
         }
-        let own_chat = self.in_own_chat();
-        if remind_files && own_chat {
-            prompt.push_str("\n\n[Codync: send_file(path, name?) shares any regular file up to 100 MiB as a downloadable card. Use it instead of sending a local path.]");
-        }
-        if remind_artifacts && own_chat {
-            prompt.push_str("\n\n[Codync: for a report, plan, tracker or dashboard the user will come back to, write one self-contained HTML file and publish_artifact(path, title) instead of a long message. To change it, edit a copy of its HTML (list_artifacts) and publish_artifact(path, artifact: its id); notify: false skips a new card in the chat.]");
-        }
-        if remind_follow_ups && own_chat {
-            prompt = format!("{prompt}\n\n[Codync: {}]", crate::routines::BRIEF);
-        }
-        let known = codync_agent::backends::harness(&self.cfg.backend).is_some();
-        let own_box = own_chat && !self.cfg.is_thread();
-        if let Some(about) = work::reminder(briefed_on_threads, known).filter(|_| own_box) {
-            prompt = format!("{prompt}\n\n[Codync: {about}]");
+        for reminder in reminders {
+            prompt = format!("{prompt}\n\n{reminder}");
         }
         // Its box, so it can say what it is doing and place more work without asking. Where `EACH_TURN` goes: a
         // custom command gets the message as written.
-        if own_box
+        if own_chat
             && known
             && let Some(lines) = work::lines(&self.hub, &self.cfg, "Your")
         {
@@ -140,36 +140,20 @@ impl Actor {
         self.turn = Some(turn);
         // Only the user's own words feed memory: not another bot's, a room's or a routine's.
         let from_user = !hidden && self.source() == TurnSource::User;
-        self.turn_text = from_user.then(|| text.to_owned());
+        // A group reply thread's dreaming is its bot's: the user's words in the room reach it (`Cmd::Dream`).
+        self.turn_text = if from_user { Some(text.to_owned()) } else { self.room_words() };
         self.turn_entries = if from_user { entry_ids.to_vec() } else { Vec::new() };
         // A room turn answers the user's message in the room; another turn, the messages it was given.
         let answered = self.active_group.as_ref().map_or(self.turn_entries.as_slice(), |g| g.answers.as_slice());
         let opens = self.prompt_call.take().filter(|call| crate::chat::calls::is_live(&self.hub.store, call));
         self.turn_call = crate::chat::calls::of_turn(&self.hub.store, answered).or(opens);
-        self.turn_memory_revision.clear();
-        self.announce = None;
-        self.first_prompt = None;
-        self.stop_requested = false;
-        self.stopped_for_message = false;
-        self.cancel_deadline = None;
+        self.reset_turn_state();
         let team_turn = if self.in_request() {
             crate::chat::team::Turn::Request
         } else {
             crate::chat::team::Turn::Chat(self.reply_hops.unwrap_or(0))
         };
         self.hub.team.start_turn(&self.cfg.id, team_turn);
-        self.exit_tail = None;
-        self.agent_error = None;
-        self.seg = Seg::None;
-        self.tools.clear();
-        self.plan_entry = None;
-        self.last_text = None;
-        self.sent.clear();
-        self.reacted = Reacted::No;
-        self.joined = false;
-        self.unheard.clear();
-        self.files.summary = None;
-        self.files.cancel();
         if hidden {
             self.hidden_turn();
         } else {
@@ -194,6 +178,7 @@ impl Actor {
             r.message = message;
         });
 
+        self.leave_gone_folder().await;
         // A new thread that works beside another in one repository does so in a worktree of its own.
         let text = &self.enter_worktree(text).await;
         // Memory files changed since (in an editor, say) reach the opening or the next notice.
@@ -201,8 +186,17 @@ impl Actor {
         let _ = tokio::task::spawn_blocking(move || memory::files::scan(&hub, &cfg)).await;
         let slot = self.slot();
         self.ensure_turn_session(slot.as_deref()).await?;
+        let rebuilt = self.room_prompt_for_new_session();
+        let text = rebuilt.as_deref().unwrap_or(text);
+        self.note_detached().await;
         let written = self.written_to_thread(entry_ids);
         let picked_up = self.hear_thread(&written);
+        // A task that goes on from another in this thread, in a session that isn't the one that did that work.
+        let went_on = (written.is_empty() && self.session_fresh && self.cfg.is_thread())
+            .then(|| work::went_on(&self.hub.store, &self.cfg))
+            .flatten();
+        // A question of its bot's among them: the thread's next message answers it.
+        work::ask::heard(&self.hub, &self.cfg, entry_ids);
         let session = self.turn_session.clone();
         self.hub.set_runtime(&self.id(), |r| r.session.clone_from(&session));
         if let Some(sid) = session {
@@ -224,7 +218,7 @@ impl Actor {
             if self.routine_completion.is_none() {
                 self.set_inflight(false);
             }
-            self.hub.team.end_turn(&self.cfg.id);
+            self.hub.end_turn(&self.cfg.id);
             self.hub.set_runtime(&self.id(), |r| {
                 r.status = BotStatus::Idle;
                 r.activity = String::new();
@@ -264,8 +258,15 @@ impl Actor {
             self.carry_in();
         }
         // What the user wrote to a thread says so, after the work itself where the session doesn't hold it.
-        let text =
-            &if written.is_empty() || agent_command { text.to_owned() } else { work::in_thread(text, picked_up) };
+        let text = &if agent_command || self.cfg.plain {
+            text.to_owned()
+        } else if !written.is_empty() {
+            work::in_thread(text, picked_up)
+        } else if let Some(earlier) = went_on {
+            format!("{earlier}\n\n{text}")
+        } else {
+            text.to_owned()
+        };
         let prompt = if std::mem::take(&mut self.raw_prompt) || agent_command {
             text.to_owned()
         } else {
@@ -287,6 +288,9 @@ impl Actor {
         memory::turns::begin_turn(&self.cfg, &sid, asked);
         // Written before this returns, so a Stop right after is sent after the prompt.
         let answer = acp.session(&sid).prompt(prompt).await?;
+        if std::mem::take(&mut self.relay.handing_off) {
+            self.handed_off(true);
+        }
         if !self.turn_memory_revision.is_empty()
             && let Err(error) =
                 memory::mark_announced(&self.hub.store, self.cfg.owner(), &sid, &self.turn_memory_revision)
@@ -322,6 +326,31 @@ impl Actor {
         picked_up
     }
 
+    /// A thread whose folder went (a worktree it removed, as the project's rules asked) works where its row says now
+    /// (`work::thread::back_to_folder`): its agent starts again there, resuming its session where the agent can
+    /// (`work::went_on` tells a new one what came before).
+    async fn leave_gone_folder(&mut self) {
+        if !self.cfg.is_thread() || tokio::fs::metadata(&self.cfg.cwd).await.is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let row = match self.hub.store.bot(&self.cfg.id) {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(thread = %self.cfg.id, error = format!("{error:#}"), "couldn't read a thread's folder");
+                return;
+            }
+        };
+        let Some(cwd) = row.map(|row| row.config.cwd).filter(|cwd| *cwd != self.cfg.cwd) else { return };
+        self.work_in(&cwd);
+        self.kill_agent().await;
+    }
+
+    /// This actor's agent works in `cwd` from its next start.
+    fn work_in(&mut self, cwd: &str) {
+        cwd.clone_into(&mut self.base.cwd);
+        cwd.clone_into(&mut self.cfg.cwd);
+    }
+
     /// A thread's first turn: when its task gets a git worktree (`work::worktree`), the thread works there from here,
     /// and `text` says so. Otherwise `text` as it is.
     async fn enter_worktree(&mut self, text: &str) -> String {
@@ -329,10 +358,9 @@ impl Actor {
             return text.to_owned();
         }
         let Some(worktree) = work::enter_worktree(&self.hub, &self.cfg).await else { return text.to_owned() };
-        self.base.cwd.clone_from(&worktree.cwd);
-        self.cfg.cwd.clone_from(&worktree.cwd);
+        self.work_in(&worktree.cwd);
         // Its row too: a host restart resumes it there, and its dev servers and artifacts start from it. Only its
-        // folder: its bot's fallbacks may have reached the row meanwhile (`work::fallbacks_changed`).
+        // folder: its bot's fallbacks may have reached the row meanwhile (`work::bot_changed`).
         let saved = {
             let _g = crate::LockExt::locked(&self.hub.emit_lock);
             self.hub.store.bot(&self.cfg.id).and_then(|row| {
@@ -346,9 +374,34 @@ impl Actor {
         format!("{text}\n\n{}", worktree.brief())
     }
 
-    pub(super) fn finish_turn(&mut self, done: &Done) {
+    /// Clears what the last turn left for the one beginning: everything its end reads that no prompt sets.
+    pub(super) fn reset_turn_state(&mut self) {
+        self.turn_memory_revision.clear();
+        self.announce = None;
+        self.first_prompt = None;
+        self.stop_requested = false;
+        self.stopped_for_message = false;
+        self.cancel_deadline = None;
+        self.exit_tail = None;
+        self.agent_error = None;
+        self.joined_failure = None;
+        self.seg = Seg::None;
+        self.tools.clear();
+        self.plan_entry = None;
+        self.last_text = None;
+        self.sent.clear();
+        self.reacted = Reacted::No;
+        self.joined = false;
+        self.unheard.clear();
+        self.files.summary = None;
+        self.files.cancel();
+    }
+
+    /// The running turn ended with `done`; `left`: what a thread's turn left running in the background
+    /// ([`Self::left_running`]). Whether the thread's task goes on with that in this session ([`Held::Background`]).
+    pub(super) fn finish_turn(&mut self, done: &Done, left: Option<Left>) -> bool {
         if self.turn.is_none() {
-            return;
+            return false;
         }
         self.after_turn(done);
         self.versions.after(&self.hub);
@@ -367,7 +420,7 @@ impl Actor {
         self.close_attempt(stopped || done.is_err());
         let mut final_text = None;
         let routine = self.active_routine.is_some();
-        let grouped = self.active_group.is_some() || routine;
+        let grouped = self.active_group.is_some() || routine || self.active_workflow.is_some();
         let delegated = self.active_request.is_some();
         let sent = std::mem::take(&mut self.sent);
         let reacted = std::mem::take(&mut self.reacted);
@@ -441,6 +494,25 @@ impl Actor {
         } else {
             final_text.clone().filter(|s| !s.trim().is_empty()).ok_or_else(no_reply::no_text)
         };
+        if let Some(step) = self.active_workflow.clone() {
+            let timed_out = self.routine_timed_out;
+            let stopped_step = !timed_out && (stopped || self.stop_requested);
+            let failed_step = timed_out || (!stopped_step && (failed || stop_reason != "end_turn"));
+            let output = (!stopped_step && !failed_step).then(|| final_text.clone()).flatten();
+            let error = if timed_out {
+                Some("This step took too long".into())
+            } else {
+                failed_step.then(|| format!("The agent didn't finish ({stop_reason})"))
+            };
+            self.routine_deadline = None;
+            self.routine_timed_out = false;
+            self.active_workflow = None;
+            let keep = self.hub.workflows.finish(&self.hub, &step, output, error, stopped_step);
+            if !keep {
+                let slot = crate::workflows::session_slot(&step);
+                self.set_session(Some(&slot), None);
+            }
+        }
         if routine {
             let (status, detail) = if self.routine_timed_out {
                 (crate::routines::Status::Failed, Some(crate::routines::TIMED_OUT.into()))
@@ -468,9 +540,15 @@ impl Actor {
             } else if stop_reason != "end_turn" {
                 Outcome::Failed(Failure::EndedEarly, format!("it ended early ({stop_reason})"))
             } else {
-                Outcome::Done(final_text.clone())
+                match left {
+                    Some(Left::Reported) => Outcome::Waiting { text: final_text.clone() },
+                    Some(Left::Detached(running)) => Outcome::LeftRunning { running, text: final_text.clone() },
+                    None => Outcome::Done(final_text.clone()),
+                }
             }
         });
+        // Its task goes on with what it left running: nothing is done yet.
+        let waits = goes_on == Some(Held::Background);
         self.turn = None;
         self.reply_hops = None;
         let host_turn = self.end_host_turn(done.is_ok() && !stopped && stop_reason == "end_turn");
@@ -493,7 +571,11 @@ impl Actor {
         }
         if let (Some(user), Some(agent), "end_turn") = (self.turn_text.take(), &final_text, stop_reason.as_str()) {
             let turn = crate::chat::naming::Turn { user, agent: agent.clone() };
-            let _ = self.dreamer.send(memory::DreamEvent::Turn(turn));
+            if self.cfg.is_room() {
+                let _ = self.hub.send_cmd(self.cfg.owner(), super::Cmd::Dream(turn));
+            } else {
+                let _ = self.dreamer.send(memory::DreamEvent::Turn(turn));
+            }
         }
         let needs = goes_on.as_ref().and_then(Held::needs);
         self.hub.set_runtime(&self.id(), |r| {
@@ -511,7 +593,7 @@ impl Actor {
             r.session = None;
         });
         self.wait_for_sign_in(goes_on.as_ref());
-        self.hub.team.end_turn(&self.cfg.id);
+        self.hub.end_turn(&self.cfg.id);
         // A room turn's news comes from the group once the room is done (see `group`).
         let more = self.queue.iter().any(|q| matches!(q, Queued::User { .. }));
         // It held back its only answer, a reaction: it said nothing, so there is nothing to tell either.
@@ -529,8 +611,9 @@ impl Actor {
                 (AlertKind::Done, _) => "Finished.".into(),
                 _ => "The agent didn't finish.".into(),
             });
-            push::notify(&self.hub, &self.cfg, None, &self.cfg.name, &body, kind);
+            push::notify(&self.hub, &self.cfg, None, &self.cfg.name, &body, kind, None);
         }
+        waits
     }
 }
 
@@ -544,8 +627,7 @@ impl Actor {
     /// answered after the turn) and tool calls the agent never closed out (they'd spin forever in the trace).
     pub(super) fn close_attempt(&mut self, failed: bool) {
         self.files.cancel();
-        self.flush(true);
-        self.seg = Seg::None;
+        self.end_seg(false);
         self.expire_decisions(crate::chat::decision::Expiry::TurnEnded);
         self.expire_perms();
         for entry_id in self.tools.values() {
@@ -587,6 +669,41 @@ impl Actor {
         analytics::turn_finished(&self.hub, &self.cfg, TurnEnd { outcome, stop_reason, failure, source, work, ms });
     }
 
+    /// A room turn that expected to go on in its session got a new one (a reload that failed, a new agent): its prompt
+    /// is built again to read the room's recent lines, not only those since the member last spoke.
+    fn room_prompt_for_new_session(&mut self) -> Option<String> {
+        if !self.session_fresh {
+            return None;
+        }
+        let owner = self.cfg.owner().to_owned();
+        let turn = self.active_group.as_mut().filter(|g| !g.fresh)?;
+        turn.fresh = true;
+        // The turn still answers the message it began on: its call and memory were taken from it.
+        let answers = turn.answers.clone();
+        match crate::chat::group::refresh(&self.hub, turn, &owner) {
+            Ok(()) => {
+                turn.answers = answers;
+                Some(turn.prompt.clone())
+            }
+            Err(error) => {
+                tracing::warn!(bot = self.cfg.id, error = format!("{error:#}"), "couldn't rebuild a room prompt");
+                None
+            }
+        }
+    }
+
+    /// In a group reply thread's room turn, what the user wrote in the room that the turn answers.
+    fn room_words(&self) -> Option<String> {
+        let turn = self.active_group.as_ref().filter(|_| self.cfg.is_room())?;
+        let words: Vec<String> = turn
+            .answers
+            .iter()
+            .filter_map(|id| self.hub.store.entry(id))
+            .filter_map(|e| e.data["text"].as_str().map(str::to_owned))
+            .collect();
+        (!words.is_empty()).then(|| words.join("\n\n"))
+    }
+
     /// The turn is a routine's run: in the chat, or a thread's whose task is one.
     pub(super) fn in_routine(&self) -> bool {
         self.active_routine.is_some() || matches!(self.task_source, Source::Routine { .. })
@@ -605,7 +722,7 @@ impl Actor {
 
     /// What started the turn that is starting or running. A thread's turn is what its task came from.
     pub(super) fn source(&self) -> TurnSource {
-        if self.in_routine() {
+        if self.in_routine() || self.active_workflow.is_some() {
             TurnSource::Routine
         } else if self.active_group.is_some() {
             TurnSource::Group
@@ -620,6 +737,30 @@ impl Actor {
 /// A finished turn alerts once the user's work is done: not when it's `quiet` (their next message
 /// is already queued, or it said nothing on purpose). A turn that ended short of `end_turn` always
 /// reports the failure.
+/// What a turn's prompt ends with, for a session whose frozen instructions are `system`: in every chat it works in (its
+/// own, a group's, a thread's), that the user's own settings come first; in the bot's own chat (`own_chat`), what
+/// predates its instructions there (`send_file`, artifacts, the follow-up brief as it is now) and its box (`known`: the
+/// agent is a harness Codync knows, `work::reminder`).
+fn reminders(system: &str, own_chat: bool, known: bool) -> Vec<String> {
+    let mut reminders: Vec<String> = context::precedence_reminder(system).into_iter().collect();
+    if !own_chat {
+        return reminders;
+    }
+    if !system.contains("send_file") {
+        reminders.push("[Codync: send_file(path, name?) shares any regular file up to 100 MiB as a downloadable card. Use it instead of sending a local path.]".to_owned());
+    }
+    if !system.contains("publish_artifact") {
+        reminders.push("[Codync: for a report, plan, tracker or dashboard the user will come back to, write one self-contained HTML file and publish_artifact(path, title) instead of a long message. To change it, edit a copy of its HTML (list_artifacts) and publish_artifact(path, artifact: its id); notify: false skips a new card in the chat.]".to_owned());
+    }
+    if !system.contains(crate::routines::BRIEF) {
+        reminders.push(format!("[Codync: {}]", crate::routines::BRIEF));
+    }
+    if let Some(about) = work::reminder(system.contains("add_task"), known) {
+        reminders.push(format!("[Codync: {about}]"));
+    }
+    reminders
+}
+
 fn turn_alert(failed: bool, stop_reason: &str, quiet: bool) -> Option<AlertKind> {
     if failed || !matches!(stop_reason, "end_turn" | "cancelled") {
         return Some(AlertKind::Failed);
@@ -638,5 +779,22 @@ mod tests {
         assert_eq!(turn_alert(false, "cancelled", false), None);
         assert_eq!(turn_alert(false, "max_turn_requests", false), Some(AlertKind::Failed));
         assert_eq!(turn_alert(true, "error", true), Some(AlertKind::Failed));
+    }
+
+    #[test]
+    fn every_session_from_before_precedence_hears_it_each_turn() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let current = context::render(&hub.store, &crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp"));
+        let precedence = context::precedence_reminder("").expect("the reminder");
+        // A thread, a group's turn or a routine's run (not the bot's own chat): the user's settings, nothing else.
+        assert_eq!(reminders("", false, true), std::slice::from_ref(&precedence));
+        let own = reminders("", true, true);
+        assert_eq!((own.first(), own.len()), (Some(&precedence), 5), "{own:?}");
+        // A session that holds it hears it no more.
+        assert_eq!(reminders(&current, false, true), [] as [String; 0]);
+        assert_eq!(
+            reminders(&current, true, true),
+            [format!("[Codync: {}]", work::reminder(true, true).expect("the box, each turn"))]
+        );
     }
 }

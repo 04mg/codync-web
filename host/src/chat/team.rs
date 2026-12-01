@@ -10,19 +10,23 @@ use crate::network::Recipient;
 use crate::store::{BotConfig, BotRow, EntryKind, Lane, Store};
 use anyhow::{Result, anyhow, bail};
 use codync_agent::acp::truncate;
-use codync_network::Access;
+use codync_network::{Access, AgentKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub mod assistant;
 mod ceilings;
+mod cloud_mail;
+pub mod control;
 mod directory;
 pub mod limit;
+pub mod mailbox;
 pub mod remote;
 mod requests;
 pub mod restart;
 pub use ceilings::Ceilings;
+pub(crate) use remote::expire_loop;
 pub use requests::{Requests, Turn};
 
 const MAX_MESSAGE_BYTES: usize = 32_000;
@@ -51,7 +55,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "list_bots",
-            "description": "List the Codync bots you can message, with their IDs, kinds, specialties and status: this computer's first, then those on the user's other computers (where Claude Code sessions and Codex threads can be offered too). Narrow it with query (words in a bot's name or description), computer, kind, or online; it returns at most limit at a time, with next for the rest.",
+            "description": "List the Codync bots you can message, with their IDs, kinds, specialties and status: this computer's first, then the coding agents' sessions here (tier pull: they read their mail themselves, so an answer may take a while or not come; tier turn: their hook tells them of it at their next step; tier push: told as soon as a letter comes, an idle session starts a turn), then those on the user's other computers (where Claude Code sessions and Codex threads can be offered too). Narrow it with query (words in a bot's name or description), computer, kind, or online; it returns at most limit at a time, with next for the rest.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -64,10 +68,13 @@ pub fn tools() -> Value {
                 },
             },
             "annotations": {"readOnlyHint": true},
+            // Always in the agent's prompt: Claude Code defers MCP tools behind tool search, and a bot then called
+            // these without their schema ("botId is required").
+            "_meta": {"anthropic/alwaysLoad": true},
         },
         {
             "name": "message_bot",
-            "description": "Send a self-contained request to another Codync bot and return as soon as it is queued. The recipient works with its own tools, folder and permissions; its final reply (or why it couldn't finish) comes back to you later as a new turn in your own chat, with replies that arrive while you are busy taken together. Don't wait or poll for it. Stopping you does not cancel accepted requests; stopping the recipient does, and you hear so. After a host restart a request that hadn't started is sent again, and one that was running comes back as failed (check its partial work before asking again).",
+            "description": "Send a self-contained request to another Codync bot and return as soon as it is queued. The recipient works with its own tools, folder and permissions; its final reply (or why it couldn't finish) comes back to you later as a new turn in your own chat, with replies that arrive while you are busy taken together. Don't wait or poll for it. Stopping you does not cancel accepted requests; stopping the recipient does, and you hear so. After a host restart a request that hadn't started is sent again, and one that was running comes back as failed (check its partial work before asking again); a request to a coding agent's session (it reads its mail itself) isn't sent again: its notice ends, the letter stays in that session's inbox, and an answer after the restart reaches you as a new request.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -77,6 +84,7 @@ pub fn tools() -> Value {
                 "required": ["botId", "message"],
             },
             "annotations": {"readOnlyHint": false, "idempotentHint": false},
+            "_meta": {"anthropic/alwaysLoad": true},
         }
     ])
 }
@@ -233,7 +241,7 @@ pub fn reply_prompt(replies: &[BotReply], access: Access) -> String {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum RequestStatus {
     Queued,
@@ -333,9 +341,9 @@ impl MessageLifetime {
                 Back::Remote(to) if status == RequestStatus::Cancelled => remote::cancelled(&self.hub, to, self.hops),
                 Back::Remote(to) => remote::answer(&self.hub, to, &outcome, self.hops),
                 Back::Assistant { request } if status == RequestStatus::Cancelled => {
-                    self.hub.assistant.cancelled(request);
+                    assistant::cancelled(&self.hub, request);
                 }
-                Back::Assistant { request } => self.hub.assistant.answered(request, outcome),
+                Back::Assistant { request } => assistant::answered(&self.hub, request, outcome),
                 Back::Local { .. } => {}
             }
             return;
@@ -493,10 +501,20 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
         "list_bots" => {
             visible_bot(hub, from)?;
             let remote = hub.network.directory().await;
-            directory::list(hub, from, args, &remote, |_| true)
+            let sessions = assistant::sessions_here(hub, None, args).await?;
+            directory::list(hub, from, args, &remote, &sessions, |_| true)
         }
         "message_bot" => {
             let (to, message) = message_args(args)?;
+            // A mailbox here: a cloud assistant's or a coding agent's session's.
+            if let Some(mailbox) = cloud_mail::mailbox_named(hub, to)? {
+                let source = visible_bot(hub, from)?;
+                return if mailbox.kind == AgentKind::Cloud {
+                    cloud_mail::from_bot(hub, &source, turn, &mailbox, message)
+                } else {
+                    remote::to_local_session(hub, &source, turn, &mailbox, message)
+                };
+            }
             match hub.network.recipient(to)? {
                 Recipient::There(target) => {
                     remote::message(hub, &visible_bot(hub, from)?, turn, &target, message).await
@@ -508,11 +526,16 @@ pub async fn call_async(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args
     }
 }
 
+/// Whether `to` names one of this computer's bots (its id or address name).
+fn names_bot(hub: &Hub, to: &str) -> bool {
+    matches!(hub.network.recipient(to), Ok(Recipient::Here(id)) if visible_bot(hub, &id).is_ok())
+}
+
 /// A team tool call among this computer's bots.
 fn call(hub: &Arc<Hub>, from: &str, turn: &str, name: &str, args: &Value) -> Result<Value> {
     let source = visible_bot(hub, from)?;
     match name {
-        "list_bots" => directory::list(hub, from, args, &[], |_| true),
+        "list_bots" => directory::list(hub, from, args, &[], &[], |_| true),
         "message_bot" => {
             let (to, message) = message_args(args)?;
             match hub.network.recipient(to)? {

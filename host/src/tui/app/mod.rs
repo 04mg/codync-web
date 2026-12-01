@@ -21,11 +21,14 @@ mod navigate;
 mod new_bot;
 mod overlay_keys;
 mod pair;
+mod projects;
 mod queue;
 mod roster;
 mod section_order;
+pub mod setups;
 mod slash;
 mod steps;
+mod thread_keep;
 mod ui;
 mod usage_chooser;
 mod whats_new;
@@ -43,6 +46,7 @@ pub use queue::Queued;
 pub use roster::{RosterLine, cursor_line, rename_fold, roster_lines, stops};
 pub use slash::SlashAction;
 pub(super) use steps::{nested, running_turn, subagent_line, working_steps};
+pub use thread_keep::palette_label;
 pub use ui::{
     ACTIONS, Action, COLORS, Click, Confirm, ConfirmAct, Dir, FIELDS, FILTERS, Field, Focus, FolderMode, FolderPicker,
     Form, Goto, GotoItem, GroupField, GroupForm, Hits, NewBot, NewBotField, Overlay, PairCode, SHAPES, Toast, Toggle,
@@ -50,8 +54,8 @@ pub use ui::{
 };
 pub use whats_new::WhatsNew;
 pub use work::{
-    Background, MAX_THREADS, Sections, Source, WorkStatus, WorkTask, can_cut_in, counts, shared_line, threads_at_once,
-    word,
+    Background, Folder, MAX_THREADS, Sections, Source, Threads, WorkStatus, WorkTask, can_cut_in, counts, is_shared,
+    threads_at_once, word,
 };
 
 use crate::tui::l10n::tr;
@@ -71,6 +75,9 @@ struct PendingSend {
     nonce: String,
     busy: bool,
 }
+
+/// Whose model list it is: the agent and its login profile (`None`: the default login).
+pub type ModelKey = (String, Option<String>);
 
 #[allow(clippy::struct_excessive_bools, reason = "independent UI flags, not a state machine")]
 pub struct App {
@@ -93,6 +100,8 @@ pub struct App {
     pub screen: Value,
     /// This computer's network (`networkView`'s shape); null on hosts without one.
     pub network: Value,
+    /// The computer's installs, running on their own or just ended (`agentSetups`).
+    pub agent_setups: Vec<Value>,
     /// The host's account and relay (`cloudStatus`, `cloud` events): null until the pair sheet asks.
     pub cloud: Value,
     /// Phones waiting for this computer to let them in (`pairingRequests`), oldest first.
@@ -154,12 +163,12 @@ pub struct App {
     pub market: (Vec<Toggle>, Vec<Toggle>),
     /// Installed connectors and skills as the host lists them.
     pub plugins: (Vec<Value>, Vec<Value>),
-    /// Models each agent offers (`None` while loading).
-    pub models: HashMap<String, Option<Vec<AgentModel>>>,
-    /// Agents whose model list came with Fast mode.
-    pub fast_mode: HashSet<String>,
-    /// The modes each agent's model list came with.
-    pub modes: HashMap<String, Vec<codync_agent::modes::Mode>>,
+    /// Models each agent (and login profile) offers (`None` while loading).
+    pub models: HashMap<ModelKey, Option<Vec<AgentModel>>>,
+    /// Agent/login-profile pairs whose model list came with Fast mode.
+    pub fast_mode: HashSet<ModelKey>,
+    /// The modes each agent's (and login profile's) model list came with.
+    pub modes: HashMap<ModelKey, Vec<codync_agent::modes::Mode>>,
     /// A setup terminal holding the screen.
     pub shell: Option<Shell>,
     /// Chats marked read since their bot's unread count last changed.
@@ -178,8 +187,21 @@ pub struct App {
     pub analytics: Option<bool>,
     /// Whether a bot with a new message moves to the top of the roster (`None`: before `hello`, or an older host).
     pub auto_order: Option<bool>,
+    /// How many days after it last ended a thread is deleted, 0 never (`None`: before `hello`, or an older host, which
+    /// lists no older threads either).
+    pub thread_keep_days: Option<u32>,
+    /// `hello.workflows`: this host serves the workflow list.
+    pub workflows: bool,
     /// Whether `resetCredentials` can be used here (`hello`): not on a Codync Cloud computer or an older host.
     pub credentials_reset: bool,
+    /// `hello.routineFolder`: a routine can name the folder its runs work in.
+    pub routine_folder: bool,
+    /// `hello.projects`: bots have a list of projects and a worktree mode, and `cwd` is always the bot's home.
+    pub projects: bool,
+    /// `hello.worktreeFill`: a git project's shared folders are linked into each new worktree (`sharedFolders`).
+    pub worktree_fill: bool,
+    /// `hello.unlimitedThreads`: a bot's threads at once may be Unlimited (`maxThreads` null).
+    pub unlimited_threads: bool,
     /// What usage analytics has reported this run (`app_opened`, `screen_viewed`).
     seen: analytics::Seen,
 }
@@ -204,6 +226,7 @@ impl App {
             usage: Value::Null,
             screen: Value::Null,
             network: Value::Null,
+            agent_setups: vec![],
             cloud: Value::Null,
             pairing_requests: vec![],
             backends: vec![],
@@ -255,7 +278,13 @@ impl App {
             hint: None,
             analytics: None,
             auto_order: None,
+            thread_keep_days: None,
+            workflows: false,
             credentials_reset: false,
+            routine_folder: false,
+            projects: false,
+            worktree_fill: false,
+            unlimited_threads: false,
             seen: analytics::Seen::default(),
         }
     }
@@ -323,8 +352,7 @@ impl App {
     /// task that needs you picks its card), else the newest.
     fn to_answer(&self, wanted: impl Fn(&Entry) -> bool) -> Option<&Entry> {
         let id = self.selected.as_ref()?;
-        let cards: Vec<&Entry> = self.lane(id).into_iter().filter(|e| e.pending() && wanted(e)).collect();
-        cards.iter().find(|e| self.pick.as_ref() == Some(&e.id)).or(cards.last()).copied()
+        card_to_answer(self.lane(id).into_iter().filter(|e| e.pending() && wanted(e)), self.pick.as_ref())
     }
 
     /// The card `task` waits on in `bot`'s chat (an approval, a choice, a sign-in): the newest one, or, when that is a
@@ -445,7 +473,7 @@ impl App {
         }
     }
 
-    /// Drops expired toasts and keeps the viewed bot marked read.
+    /// Drops expired toasts, keeps the viewed bot marked read and the shown thread's pull request fresh.
     pub fn tick(&mut self) {
         if self.selected.is_none()
             && let Some(id) = self.roster().first().map(|b| b.id.clone())
@@ -470,6 +498,7 @@ impl App {
         if self.chat_top && self.chat_visible() {
             self.load_history();
         }
+        self.refresh_shown_thread_pr();
     }
 
     fn load_history(&mut self) {
@@ -509,6 +538,21 @@ pub fn copy(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{}\x07", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text));
     let _ = out.flush();
+}
+
+/// The card among `cards` (oldest first) that the chat's keys answer: the picked one, else the newest.
+pub(in crate::tui) fn card_to_answer<'a>(
+    cards: impl IntoIterator<Item = &'a Entry>,
+    pick: Option<&String>,
+) -> Option<&'a Entry> {
+    let mut newest = None;
+    for e in cards {
+        if pick == Some(&e.id) {
+            return Some(e);
+        }
+        newest = Some(e);
+    }
+    newest
 }
 
 fn page(h: usize) -> isize {

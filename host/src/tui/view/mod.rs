@@ -19,7 +19,9 @@ mod goto;
 mod help;
 mod kofi;
 mod lead_agent;
+mod mcp_access;
 mod network;
+mod network_assistants;
 mod network_rules;
 mod new_bot;
 mod overlay;
@@ -36,6 +38,7 @@ mod transcript;
 mod usage;
 mod whats_new;
 mod work;
+mod workflows;
 
 pub(super) use buffer::{centered, frame_box, hline, put, restyle, rput, u, window};
 pub(super) use chat::composer_lines;

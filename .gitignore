@@ -36,3 +36,7 @@ __pycache__/
 apps/web/internal/ui/dist/*
 !apps/web/internal/ui/dist/.keep
 apps/web/bin/
+
+# Local scratch: Playwright MCP captures and task notes
+/.playwright-mcp/
+/work/

@@ -55,6 +55,7 @@ pub(crate) async fn start_with(
                 continue;
             }
         };
+        let turn = acp::first_session::turn(backend).await;
         let (acp, mut rx) = match Acp::spawn(&cmd.acp(), &dir.to_string_lossy(), &env) {
             Ok(v) => v,
             Err(e) => {
@@ -62,6 +63,7 @@ pub(crate) async fn start_with(
                 continue;
             }
         };
+        acp.until_session(turn);
         let init = acp.request(
             "initialize",
             json!({
@@ -112,7 +114,7 @@ pub async fn authenticate(store: &Store, backend: &str, method: &str) -> Result<
 pub(crate) async fn authenticate_account(store: &Store, backend: &str, id: &str) -> Result<()> {
     let Started { acp, inbox, init, cmd } = start_with(store, backend, Some(id), &[]).await?;
     let own = |m: &super::Method| matches!(m.kind, super::MethodKind::Agent);
-    let Some(method) = super::methods(backend, &init, &cmd).into_iter().find(own) else {
+    let Some(method) = acp::auth::methods(backend, &init, &cmd.program).into_iter().find(own) else {
         acp.kill().await;
         bail!("the agent offers no sign-in of its own");
     };

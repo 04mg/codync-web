@@ -14,6 +14,10 @@ pub(crate) fn validate(cfg: &BotConfig) -> Result<()> {
     if cfg.lead && cfg.hidden {
         bail!("the lead bot can't be hidden");
     }
+    // An app from before threads without a bot lists it as a hidden bot of the user's: it stays out of its roster.
+    if cfg.plain && !cfg.hidden {
+        bail!("the box of threads without a bot stays hidden");
+    }
     if !cfg.cwd.is_empty() && !std::path::Path::new(&cfg.cwd).is_dir() {
         bail!("workspace folder does not exist: {}", cfg.cwd);
     }
@@ -26,8 +30,8 @@ pub(crate) fn validate(cfg: &BotConfig) -> Result<()> {
     if cfg.mode.as_deref().is_some_and(|m| m.trim().is_empty() || m.len() > 64) {
         bail!("mode must be one of the agent's mode ids, or null for its default");
     }
-    if !(1..=crate::store::MAX_THREADS).contains(&cfg.max_threads) {
-        bail!("maxThreads is 1 to {}", crate::store::MAX_THREADS);
+    if cfg.max_threads.is_some_and(|n| !(1..=crate::store::MAX_THREADS).contains(&n)) {
+        bail!("maxThreads is 1 to {}, or null for no limit", crate::store::MAX_THREADS);
     }
     cfg.compaction.check().map_err(anyhow::Error::msg)?;
     crate::agent::fallback::check(cfg)?;

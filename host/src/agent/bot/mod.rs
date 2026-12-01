@@ -12,13 +12,13 @@
 //! its dreaming (`memory`), messages sent while it works are folded into
 //! its next turn, and a turn cut off by a host restart is resumed.
 //!
-//! Lanes: besides its own chat, a bot talks in group chats (turns in its main session,
-//! written to the group's transcript; see `group`). A routine run talks in its chat
-//! from a session of its own (see `session`).
+//! Lanes: besides its own chat, a bot talks in group chats, from its reply thread for each
+//! group (an actor of its own, writing to the group's transcript; see `group::thread`). A
+//! routine run talks in its chat from a session of its own (see `session`).
 
+mod background_tasks;
 mod background_work;
 mod cmd;
-mod codex_names;
 mod codex_section;
 mod commands;
 mod compaction;
@@ -31,7 +31,6 @@ mod inflight;
 mod launch;
 mod lifecycle;
 mod modes;
-mod pi_tools;
 mod queue;
 mod session;
 mod sign_in;
@@ -42,12 +41,13 @@ mod updates;
 
 pub use cmd::Cmd;
 use cmd::{HostTurn, Queued};
+use codync_agent::mcp_names::Renamed;
 pub use commands::listed as agent_commands;
-pub(crate) use compaction::conversation;
 pub use compaction::{context_window, offers_threshold};
+pub(crate) use fallback::{kept_step, owe_move};
 use inflight::Inflight;
 pub(crate) use inflight::resumable;
-pub(crate) use launch::{launch_commands, select_model, start_agent, start_first, system_prompt};
+pub(crate) use launch::{Background, launch_commands, select_model, start_agent, start_first, system_prompt};
 
 use crate::chat::context::{Identity, Snapshot};
 use crate::chat::group::GroupTurn;
@@ -104,6 +104,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         turn_session: None,
         active_group: None,
         active_routine: None,
+        active_workflow: None,
         routine_deadline: None,
         routine_timed_out: false,
         routine_completion: None,
@@ -127,6 +128,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         queue: VecDeque::new(),
         steers_in_flight: HashMap::new(),
         held_done: None,
+        joined_failure: None,
         active_request: None,
         task_source: crate::chat::work::Source::Bot,
         reply_hops: None,
@@ -135,6 +137,9 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         prompt_call: None,
         seg: Seg::None,
         tools: HashMap::new(),
+        detached_before: None,
+        agent_turn: None,
+        done_tx: None,
         plan_entry: None,
         last_text: None,
         sent: Vec::new(),
@@ -213,8 +218,8 @@ pub(crate) struct Conn {
     /// Each session's context use and window size at its last `usage_update` that reported use (a stream's
     /// provisional zero is skipped, see `record_usage`).
     usage: HashMap<String, (u64, u64)>,
-    /// Codync's MCP servers each session knows by another name (`codex_names`), as it was created or loaded with.
-    renamed: HashMap<String, codex_names::Renamed>,
+    /// Codync's MCP servers each session knows by another name (`codync_agent::mcp_names`), as it was created or loaded with.
+    renamed: HashMap<String, Renamed>,
     /// The login profile the process runs on, which isn't removed meanwhile.
     on_profile: Option<crate::agent::login_profiles::Running>,
     /// The `CODEX_HOME` the process started with, when it isn't Codex's own default.
@@ -278,7 +283,7 @@ struct Actor {
     /// The bot as the agent it runs on now sees it: `base`, or one of its fallbacks (`agent::fallback::effective`).
     cfg: BotConfig,
     conn: Option<Conn>,
-    /// The main session: the bot's own chat and its group turns.
+    /// The main session: the bot's own chat (a group reply thread's: that group's room turns).
     session_id: Option<String>,
     /// Routine run slot -> the run's session (loaded from kv on first use).
     run_sessions: HashMap<String, String>,
@@ -288,6 +293,7 @@ struct Actor {
     turn_session: Option<String>,
     active_group: Option<GroupTurn>,
     active_routine: Option<String>,
+    active_workflow: Option<String>,
     routine_deadline: Option<Instant>,
     routine_timed_out: bool,
     routine_completion: Option<RoutineCompletion>,
@@ -343,6 +349,15 @@ struct Actor {
     prompt_call: Option<String>,
     seg: Seg,
     tools: HashMap<String, String>,
+    /// A thread's: the sessions its agent ran detached in when its task's round began, which aren't what the task
+    /// leaves running (`left_running`, #634). Kept while the task goes on with what a turn left running.
+    detached_before: Option<Vec<i32>>,
+    /// The turn its agent began by itself while it runs (`background_tasks`).
+    agent_turn: Option<background_tasks::AgentTurn>,
+    /// How a turn of the agent's own that joined the running prompt failed, kept for that prompt's end.
+    joined_failure: Option<anyhow::Error>,
+    /// Where a turn ends (`run`'s own channel), for one the agent began by itself, which no prompt answers.
+    done_tx: Option<mpsc::UnboundedSender<Done>>,
     plan_entry: Option<String>,
     /// What it wrote last this turn, since its last `send_message` or `react`.
     last_text: Option<String>,
@@ -374,7 +389,7 @@ struct Actor {
     cancel_deadline: Option<Instant>,
     /// Last stderr lines of an agent process that just exited.
     exit_tail: Option<String>,
-    /// The error the agent said its turn ended in while answering it as a success (pi, `pi_tools::turn_result`).
+    /// The error the agent said its turn ended in while answering it as a success (pi, `codync_agent::pi::turn_result`).
     agent_error: Option<String>,
     /// The agent's process is stale (its tools changed, or the grants or sign-in it started with are gone): a new one
     /// starts before the next turn, which reopens its session. An agent that can't reopen one keeps its process.
@@ -411,7 +426,13 @@ impl Actor {
                 inc => self.on_incoming(Some(inc)).await,
             }
         }
-        let done = pi_tools::turn_result(done, self.agent_error.take());
+        // One of those began a turn of the agent's own: this one goes on with it (`turn_ended`).
+        if self.agent_turn.is_some() {
+            self.held_done = Some(done);
+            return;
+        }
+        let done = background_tasks::joined_end(done, self.joined_failure.take());
+        let done = codync_agent::pi::turn_result(done, self.agent_error.take());
         if let Err(error) = &done
             && self.fall_back(error, done_tx).await
         {
@@ -419,10 +440,15 @@ impl Actor {
         }
         let (session, routine) = (self.turn_session.clone(), self.active_routine.is_some());
         let failed = done.as_ref().is_err_and(acp::may_end_session);
-        self.finish_turn(&done);
+        let left = self.left_running(&done).await;
+        if self.finish_turn(&done, left) {
+            // Its task waits on what it left running, in this session and this agent: nothing of either goes.
+            return self.next_in_queue(done_tx).await;
+        }
         match session {
-            // A thread's session is spent like a run's; a task that follows reopens it.
-            Some(sid) if routine || self.cfg.is_thread() => self.release_spent(&sid).await,
+            // A thread's session is spent like a run's; a task that follows reopens it. A group reply thread keeps its
+            // agent for the room's next turn, as a bot does for its chat.
+            Some(sid) if routine || self.cfg.in_box() => self.release_spent(&sid).await,
             Some(sid) if failed => self.close_reopenable(&sid).await,
             _ => {}
         }
@@ -433,6 +459,7 @@ impl Actor {
     /// `interrupted`: the previous host process stopped a turn in the bot's chat; resume it first.
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, interrupted: Option<Lane>) {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+        self.done_tx = Some(done_tx.clone());
         let mut flush_tick = tokio::time::interval(Duration::from_millis(300));
         if let Some(run) = self.hub.routines.recovery(&self.cfg.id) {
             self.active_routine = Some(run.id.clone());
@@ -457,15 +484,15 @@ impl Actor {
                         self.set_inflight(false);
                         self.next_in_queue(&done_tx).await;
                     }
-                    if self.active_routine.is_some() && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
+                    if (self.active_routine.is_some() || self.active_workflow.is_some()) && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
                         self.routine_timed_out = true;
                         self.stop_requested = true;
-                        if let Some(c) = self.conn.take() { c.acp.kill().await; }
+                        self.kill_agent().await;
                     }
                     // The agent ignored the cancel: stop its process so the bot is free again.
                     if self.turn.is_some() && self.cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         self.cancel_deadline = None;
-                        if let Some(c) = self.conn.take() { c.acp.kill().await; }
+                        self.kill_agent().await;
                     }
                     self.release_idle().await;
                     // The idle check may have queued a compaction.
@@ -476,7 +503,7 @@ impl Actor {
             }
         }
         self.files.cancel();
-        self.hub.team.end_turn(&self.cfg.id);
+        self.hub.end_turn(&self.cfg.id);
         self.complete_request(Err(anyhow!("recipient shut down")), true);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
@@ -494,6 +521,11 @@ impl Actor {
         self.cfg.id.clone()
     }
 
+    /// Who the entries it writes are by: the bot itself, or a group reply thread's bot (the room shows who spoke).
+    fn author(&self) -> &str {
+        if self.cfg.is_room() { self.cfg.owner() } else { &self.cfg.id }
+    }
+
     fn set_activity(&self, a: &str) {
         if self.hub.runtime(&self.cfg.id).activity != a {
             let a = a.to_owned();
@@ -505,9 +537,10 @@ impl Actor {
         }
     }
 
-    /// Adds an entry to the current lane, signed by this bot (a group shows who said it).
+    /// Adds an entry to the current lane, signed by this bot (a group shows who said it; a reply thread signs as
+    /// its bot).
     fn add(&self, kind: EntryKind, turn: i64, mut data: Value) -> Option<Entry> {
-        data["author"] = self.cfg.id.clone().into();
+        data["author"] = self.author().into();
         if let (EntryKind::Agent, Some(call)) = (kind, &self.turn_call) {
             data["call"] = call.clone().into();
         }
