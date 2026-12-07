@@ -1,37 +1,28 @@
 import { test, expect } from '@playwright/test'
-import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { api, appPage, attach, openPage, sandbox } from './sandbox.ts'
+import { api, appPage, attach, d1, openPage, sandbox } from './sandbox.ts'
+import { moveComputerTo } from './app-model.ts'
 import { fixtureCommand } from './fixture-command.ts'
 
 type View = { cloudAssistants?: { clientId: string; address: string; label: string; domain: string | null }[] }
 
-const cloudDir = resolve(__dirname, '../../../cloud')
 const USER = 'user_e2e_assistants'
 const GPT = 'https://chatgpt.com/oauth/e2e/client.json'
 const CLAUDE = 'https://claude.ai/oauth/mcp-oauth-client-metadata'
 // A scripted agent whose `TRY <to> <message>` sends message_bot (host/tests/fixtures/team_agent.py).
 const agent = resolve(__dirname, '../../../host/tests/fixtures/team_agent.py')
 
-/** Runs `sql` on the sandbox's own local cloud (`npm run dev` starts one on a branch that changes cloud/). */
-function d1(sql: string): unknown[] {
-  const out = execFileSync('npx', ['wrangler', 'd1', 'execute', 'DB', '--local', '--env', 'local', '--persist-to', join(sandbox().home, 'cloud/wrangler'), '--json', '--command', sql], { cwd: cloudDir, encoding: 'utf8' })
-  return (JSON.parse(out.slice(out.indexOf('['))) as { results: unknown[] }[]).flatMap((r) => r.results)
-}
-
 test("the account's cloud assistants show on the Network page with their letters waiting, and one is renamed and another forgotten there", async () => {
   test.skip(!existsSync(join(sandbox().home, 'cloud/local-cloud.json')), 'Needs the sandbox\'s own local cloud (npm run dev -- --cdp --local-cloud).')
   test.setTimeout(120_000)
   const { browser, page } = await attach()
   let botId: string | undefined
+  // The sandbox's computer in an account with two assistant apps, as the cloud gives them on their first calls.
+  const computer = await moveComputerTo(page, USER)
   try {
-    // The sandbox's computer in an account with two assistant apps, as the cloud gives them on their first calls.
-    const [computer] = d1('SELECT id FROM computers LIMIT 1') as { id: string }[]
     const now = Date.now()
     d1(`DELETE FROM assistant_clients WHERE owner_user_id = '${USER}'; DELETE FROM assistant_retired WHERE owner_user_id = '${USER}';
-      INSERT OR IGNORE INTO accounts(user_id, email, created_at) VALUES ('${USER}', NULL, ${now});
-      UPDATE computers SET owner_user_id = '${USER}', claimed_at = ${now} WHERE id = '${computer!.id}';
       INSERT INTO assistant_clients(owner_user_id, client_id, address, label, domain, created_at, last_seen_at) VALUES
         ('${USER}', '${GPT}', 'chatgpt', 'ChatGPT', 'chatgpt.com', ${now}, ${now}),
         ('${USER}', '${CLAUDE}', 'claude', 'Claude', 'claude.ai', ${now + 1}, ${now + 1})`)
@@ -79,6 +70,7 @@ test("the account's cloud assistants show on the Network page with their letters
     await openPage(page, 'Bots')
   } finally {
     if (botId) await api(page, 'deleteBot', { botId }).catch(() => {})
+    await computer.restore()
     await browser.close()
   }
 })

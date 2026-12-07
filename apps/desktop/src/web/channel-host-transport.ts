@@ -7,7 +7,7 @@ import { ChannelError, type ChannelTransport } from './channel/transport'
 
 export function hostError(error: unknown): HostError {
   if (error instanceof HostError) return error
-  if (error instanceof ChannelError) return new HostError(error.status, error.message, error.offline)
+  if (error instanceof ChannelError) return new HostError(error.status, error.message, null, error.versionRefusal, error.offline)
   return new HostError(0, error instanceof Error ? error.message : String(error))
 }
 

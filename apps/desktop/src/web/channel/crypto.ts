@@ -4,12 +4,17 @@
 // WebCrypto key (device-key.ts).
 
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js'
-import { ed25519, x25519 } from '@noble/curves/ed25519.js'
+import { ed25519 } from '@noble/curves/ed25519.js'
 import { expand, extract } from '@noble/hashes/hkdf.js'
 import { sha256 } from '@noble/hashes/sha2.js'
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js'
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
+
+/** X-Wing sizes (§6.2): a public key and a ciphertext. */
+export const XWING_PUBLIC = 1216
+export const XWING_CIPHERTEXT = 1120
 
 /** The device's long-term Ed25519 key: its public half and a signer that never exposes the private half. */
 export interface DeviceSigner {
@@ -48,12 +53,6 @@ function u64be(c: number) {
   return out
 }
 
-function dh(priv: Uint8Array, pub: Uint8Array): Uint8Array {
-  const ss = x25519.getSharedSecret(priv, pub)
-  if (ss.every((b) => b === 0)) throw new Error('all-zero shared secret')
-  return ss
-}
-
 // MARK: identity (§1)
 
 export const cidRaw = (hostSignPub: Uint8Array) => sha256(hostSignPub).subarray(0, 16)
@@ -87,14 +86,14 @@ export interface ChannelKeys {
 }
 
 export const hs1Input = (cid: Uint8Array, dk: Uint8Array, ekD: Uint8Array, n: Uint8Array) =>
-  concat(enc.encode('codync/hs1/v1'), cid, dk, ekD, n)
+  concat(enc.encode('codync/hs1/v2'), cid, dk, ekD, n)
 
-export const transcriptHash = (cid: Uint8Array, dk: Uint8Array, ekD: Uint8Array, n: Uint8Array, ekH: Uint8Array) =>
-  sha256(concat(enc.encode('codync/hs2/v1'), cid, dk, ekD, n, ekH))
+export const transcriptHash = (cid: Uint8Array, dk: Uint8Array, ekD: Uint8Array, n: Uint8Array, ct: Uint8Array) =>
+  sha256(concat(enc.encode('codync/hs2/v2'), cid, dk, ekD, n, ct))
 
-export function channelKeys(ekPriv: Uint8Array, peerEk: Uint8Array, th: Uint8Array): ChannelKeys {
-  const prk = extract(sha256, dh(ekPriv, peerEk), th)
-  return { d2h: expand(sha256, prk, enc.encode('codync/d2h/v1'), 32), h2d: expand(sha256, prk, enc.encode('codync/h2d/v1'), 32) }
+export function channelKeys(ss: Uint8Array, th: Uint8Array): ChannelKeys {
+  const prk = extract(sha256, ss, th)
+  return { d2h: expand(sha256, prk, enc.encode('codync/d2h/v2'), 32), h2d: expand(sha256, prk, enc.encode('codync/h2d/v2'), 32) }
 }
 
 export class IdentityChanged extends Error {
@@ -103,40 +102,41 @@ export class IdentityChanged extends Error {
   }
 }
 
-/** One handshake attempt: a fresh ephemeral key and nonce, the signed `hello`, then `finish(welcome)`. */
+/** One handshake attempt: a fresh ephemeral X-Wing key and nonce, the signed `hello`, then `finish(welcome)`. */
 export class Handshake {
   private readonly device: DeviceSigner
   private readonly hostSignPub: Uint8Array
-  private readonly ekPriv: Uint8Array
+  private readonly ekSec: Uint8Array
   private readonly ekPub: Uint8Array
   private readonly n: Uint8Array
   private readonly cid: Uint8Array
 
-  /** `ekPriv` and `n` are fixed only by the vector tests. */
-  constructor(device: DeviceSigner, hostSignPub: Uint8Array, ekPriv = x25519.utils.randomSecretKey(), n = random(32)) {
+  /** `seed` and `n` are fixed only by the vector tests. */
+  constructor(device: DeviceSigner, hostSignPub: Uint8Array, seed = random(32), n = random(32)) {
     this.device = device
     this.hostSignPub = hostSignPub
-    this.ekPriv = ekPriv
-    this.ekPub = x25519.getPublicKey(ekPriv)
+    const eph = xwing.keygen(seed)
+    this.ekSec = eph.secretKey
+    this.ekPub = eph.publicKey
     this.n = n
     this.cid = cidRaw(hostSignPub)
   }
 
   async hello(pair: boolean): Promise<Record<string, unknown>> {
     const sig = await this.device.sign(hs1Input(this.cid, this.device.publicKey, this.ekPub, this.n))
-    const hello: Record<string, unknown> = { t: 'hello', v: 1, dk: b64url(this.device.publicKey), ek: b64url(this.ekPub), n: b64url(this.n), sig: b64url(sig) }
+    const hello: Record<string, unknown> = { t: 'hello', v: 2, dk: b64url(this.device.publicKey), ek: b64url(this.ekPub), n: b64url(this.n), sig: b64url(sig) }
     if (pair) hello.pair = true
     return hello
   }
 
   /** Verifies the host's signature with the pinned key; a mismatch means a different (or fake) computer. */
-  finish(welcome: { ek?: unknown; sig?: unknown }): ChannelKeys {
-    if (typeof welcome.ek !== 'string' || typeof welcome.sig !== 'string') throw new Error('malformed welcome')
-    const ekH = unb64url(welcome.ek)
-    if (ekH.length !== 32) throw new Error('malformed welcome')
-    const th = transcriptHash(this.cid, this.device.publicKey, this.ekPub, this.n, ekH)
+  finish(welcome: { ct?: unknown; sig?: unknown }): ChannelKeys {
+    if (typeof welcome.ct !== 'string' || typeof welcome.sig !== 'string') throw new Error('malformed welcome')
+    const ct = unb64url(welcome.ct)
+    if (ct.length !== XWING_CIPHERTEXT) throw new Error('malformed welcome')
+    const th = transcriptHash(this.cid, this.device.publicKey, this.ekPub, this.n, ct)
     if (!verify(this.hostSignPub, unb64url(welcome.sig), th)) throw new IdentityChanged()
-    return channelKeys(this.ekPriv, ekH, th)
+    return channelKeys(xwing.decapsulate(ct, this.ekSec), th)
   }
 }
 
@@ -226,17 +226,17 @@ export class FrameCodec {
 
 // MARK: mailbox (§6.4)
 
-/** Seals one mailbox item for an offline host. A fresh ephemeral key every call (MUST: the AEAD nonce is fixed). */
+/** Seals one mailbox item for an offline host. A fresh X-Wing encapsulation every call (MUST: the AEAD nonce is fixed). */
 export async function sealMailbox(device: DeviceSigner, hostSignPub: Uint8Array, hostBoxPub: Uint8Array, clientNonce: string, inner: string,
   /** Fixed only by the vector tests. */
-  eprv = x25519.utils.randomSecretKey()): Promise<Uint8Array> {
+  randomness?: Uint8Array): Promise<Uint8Array> {
   const cid = cidRaw(hostSignPub)
-  const epk = x25519.getPublicKey(eprv)
-  const prk = extract(sha256, dh(eprv, hostBoxPub), concat(enc.encode('codync/mbox/v1'), cid, device.publicKey, epk))
-  const key = expand(sha256, prk, enc.encode('codync/mbox-key/v1'), 32)
+  const { cipherText: kct, sharedSecret: ss } = randomness ? xwing.encapsulate(hostBoxPub, randomness) : xwing.encapsulate(hostBoxPub)
+  const prk = extract(sha256, ss, sha256(concat(enc.encode('codync/mbox/v2'), cid, device.publicKey, hostBoxPub, kct)))
+  const key = expand(sha256, prk, enc.encode('codync/mbox-key/v2'), 32)
   const ct = chacha20poly1305(key, new Uint8Array(12), concat(device.publicKey, enc.encode(clientNonce))).encrypt(enc.encode(inner))
-  const sig = await device.sign(concat(enc.encode('codync/mbox/v1'), cid, epk, ct))
-  return concat(epk, sig, ct)
+  const sig = await device.sign(concat(enc.encode('codync/mbox/v2'), cid, kct, ct))
+  return concat(kct, sig, ct)
 }
 
 // MARK: pairing and access (§4)

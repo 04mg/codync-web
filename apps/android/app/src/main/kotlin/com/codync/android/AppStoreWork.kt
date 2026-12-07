@@ -48,11 +48,12 @@ internal fun workKey(botId: String) = "work:$botId"
 private const val THREAD_START_MILLIS = 10_000L
 
 /**
- * Starts a thread on [text] (`startThread`): with [botId] on the bot's own settings but what [setup] changes, or with none on [setup]; a failure
- * goes to [failed], where it was written. Its task arrives through sync: once it has a thread, [done] gets its thread
+ * Starts a thread on [text] (`startThread`): with [botId] on the bot's own settings but what [setup] changes, or with none on [setup]. A
+ * failure goes to [failed], where it was written. Its task arrives through sync: once it has a thread, [done] gets its thread
  * chat; one with none by then (it waits behind others, or never came) opens its bot's details, and [done] gets null.
  */
-internal fun AppStore.startThread(botId: String?, text: String, setup: JsonObject?, failed: (String) -> Unit, done: (ThreadRef?) -> Unit) =
+internal fun AppStore.startThread(botId: String?, text: String, setup: JsonObject?, failed: (String) -> Unit,
+    done: (ThreadRef?) -> Unit) =
     action(startThreadKey(botId)) {
         val request = buildJsonObject {
             botId?.let { put("botId", it) }
@@ -111,6 +112,11 @@ internal suspend fun AppStore.lastPlainThread(): ThreadSetup? =
     try { ThreadSetup.decode((callHost("lastPlainThread", buildJsonObject {}) as? JsonObject)?.get("setup")) }
     catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { null }
+
+/** [botId]'s task [taskId] drops the pick of its own and runs on its bot's agent, login and model again (`setThreadModel`
+ *  with `follow`, Follow the bot); sync brings its row with it. */
+internal fun AppStore.followBot(botId: String, taskId: String) =
+    command("setThreadModel", buildJsonObject { put("botId", botId); put("taskId", taskId); put("follow", true) }, threadModelKey(botId, taskId))
 
 /** Busy while [botId]'s task [taskId] is being switched to another model. */
 internal fun threadModelKey(botId: String, taskId: String) = "threadModel:$botId/$taskId"

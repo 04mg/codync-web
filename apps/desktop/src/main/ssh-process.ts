@@ -2,8 +2,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
-import { keyscanArguments, orphanTunnelPattern, ownsWindowsTunnel, presentedKeyArguments, type WindowsProcess } from './ssh-command.ts'
-import type { Resolved } from './ssh-parse.ts'
+import type { SSHProfile } from '../shared/ssh.ts'
+import { keyscanArguments, listsPqKex, orphanTunnelPattern, ownsWindowsTunnel, pqKexAlgorithms, presentedKeyArguments, resolveArguments, type WindowsProcess } from './ssh-command.ts'
+import { parseConfig, type Resolved } from './ssh-parse.ts'
 
 const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
 
@@ -24,6 +25,20 @@ const LSOF = ['/usr/sbin/lsof', '/usr/bin/lsof'].find((p) => existsSync(p)) ?? n
 export function missingTools(): string | null {
   if ([SSH, KEYGEN, KEYSCAN].every((tool) => existsSync(tool))) return null
   return process.platform === 'win32' ? 'Install OpenSSH Client in Windows Settings → Optional features, then connect again.' : 'Install OpenSSH, then connect again.'
+}
+
+let pqKex: Promise<boolean> | undefined
+
+/** Whether this computer's ssh has the ML-KEM key exchange (`kexOptions`): asked once per run of the app. */
+export const sshHasPqKex = () => (pqKex ??= run(SSH, ['-Q', 'kex']).then((r) => r.status === 0 && listsPqKex(r.stdout)))
+
+/** The `KexAlgorithms` every sign-in to a host uses (`pqKexAlgorithms`), from what `ssh -G` resolved for it. */
+export const signInKex = async (resolved: Resolved | null) => pqKexAlgorithms(await sshHasPqKex(), resolved?.kexAlgorithms ?? null)
+
+/** What `ssh -G` resolves the profile to, or null when it can't. */
+export async function resolveConfig(profile: SSHProfile) {
+  const config = await run(SSH, resolveArguments(profile))
+  return config.status === 0 ? parseConfig(config.stdout) : null
 }
 
 /** The last thing the tool said, for showing next to an error. */
@@ -62,7 +77,8 @@ export async function scanHostKeys(r: Resolved): Promise<string> {
   const file = join(dir, 'known_hosts')
   await run(SSH, presentedKeyArguments(r, file))
   const text = await fs.readFile(file, 'utf8').catch(() => '')
-  await fs.rm(dir, { recursive: true, force: true }).catch(() => { /* A scratch folder left in temp is harmless. */ })
+  // eslint-disable-next-line no-restricted-syntax -- a scratch folder left in temp is harmless
+  await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
   return text
 }
 
@@ -106,7 +122,8 @@ export async function sshListens(pid: number, port: number): Promise<boolean> {
       const link = await fs.readlink(`/proc/${pid}/fd/${fd}`).catch(() => '')
       if (inodes.includes(link)) return true
     }
-  } catch { /* A process can exit while its sockets are inspected. */ }
+  // eslint-disable-next-line no-restricted-syntax -- a process can exit while its sockets are inspected
+  } catch {}
   return false
 }
 
@@ -121,7 +138,8 @@ export async function killOrphanTunnels(dir: string) {
   try {
     for (const candidate of JSON.parse(result.stdout) as WindowsProcess[]) {
       if (!ownsWindowsTunnel(candidate, SSH, dir)) continue
-      try { process.kill(candidate.ProcessId) } catch { /* Already exited. */ }
+      // eslint-disable-next-line no-restricted-syntax -- it already exited
+      try { process.kill(candidate.ProcessId) } catch {}
     }
   } catch (error) { console.error('ssh: could not inspect leftover tunnels', error) }
 }

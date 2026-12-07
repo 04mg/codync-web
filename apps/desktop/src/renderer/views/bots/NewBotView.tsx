@@ -127,7 +127,7 @@ function CreateLayout({ title, preview, name, placeholder, onName, canCreate, co
   return (
     <VStack className="create-sheet">
       <ModalHeader title={tr(title)} />
-      <VStack align="center" gap={20} className="create-body">
+      <VStack align="center" gap={20} className="create-body scroll-edges">
         {preview}
         <input
           className="field-box create-name"
@@ -152,7 +152,7 @@ function CreateLayout({ title, preview, name, placeholder, onName, canCreate, co
         ) : null}
         <Spacer />
         <Button kind="secondary" onClick={dismiss}>Cancel</Button>
-        <Button onClick={submit} disabled={!ready}>{saving ? <Spinner /> : 'Create'}</Button>
+        <Button onClick={submit} disabled={!ready}>{saving ? <Spinner color="currentColor" /> : 'Create'}</Button>
       </HStack>
     </VStack>
   )

@@ -4,11 +4,16 @@ import com.codync.android.core.BackgroundTask
 import com.codync.android.core.Bot
 import com.codync.android.core.Computer
 import com.codync.android.core.Entry
+import com.codync.android.core.FromGroup
+import com.codync.android.core.GroupTask
+import com.codync.android.core.GroupTaskStatus
 import com.codync.android.core.MirrorEvent
 import com.codync.android.core.PendingSend
 import com.codync.android.core.SendStatus
 import com.codync.android.core.SourceKind
 import com.codync.android.core.StartedBy
+import com.codync.android.core.ThreadAwaiting
+import com.codync.android.core.ThreadPhase
 import com.codync.android.core.WaitKind
 import com.codync.android.core.WorkTask
 import com.codync.android.core.WorkSource
@@ -54,6 +59,8 @@ class WorkWordsTest {
         val quiet = working
         assertEquals(CapsuleLabel(WorkStatus.Working, "Fix login", since = 5, stops = quiet), capsuleLabel(listOf(quiet), traditional))
         assertEquals("思考中…", capsuleLabel(listOf(thinking), traditional)?.text)
+        // Between turns, what its thread does, as on the iPhone and the desktop.
+        assertEquals("In the background", capsuleLabel(listOf(thinking.copy(phase = ThreadPhase.Background)), english)?.text)
     }
 
     @Test fun `the capsule counts what works and what waits, a part left out at none`() {
@@ -94,8 +101,8 @@ class WorkWordsTest {
     @Test fun `a roster row says the most pressing thing first`() {
         val box = listOf(working, working, waiting, waiting, waiting)
         // Needs you: the chat's own card says what it asks; a task's only that it needs the user, as on every client.
-        assertEquals(BotLine(BotLineKind.NeedsYou, "Wants to run a command"), botLine(bot("needsInput", "Wants to run a command", box + needsYou), english))
-        assertEquals(BotLine(BotLineKind.NeedsYou, "Needs approval"), botLine(bot("needsInput"), english))
+        assertEquals(BotLine(BotLineKind.NeedsYou, "Wants to run a command"), botLine(bot("needsYou", "Wants to run a command", box + needsYou), english))
+        assertEquals(BotLine(BotLineKind.NeedsYou, "Needs approval"), botLine(bot("needsYou"), english))
         assertEquals(BotLine(BotLineKind.NeedsYou, "Needs you"), botLine(bot("working", "Thinking…", box + needsYou), english))
         // Then the chat's own activity.
         assertEquals(BotLine(BotLineKind.Working, "Thinking…"), botLine(bot("working", "Thinking…", box), english))
@@ -104,10 +111,21 @@ class WorkWordsTest {
         assertEquals(BotLine(BotLineKind.Working, "2 working · 3 waiting"), botLine(bot(work = box), english))
         assertEquals(BotLine(BotLineKind.Working, "2 working"), botLine(bot(work = box.take(2)), english))
         assertEquals(BotLine(BotLineKind.Waiting, "3 waiting"), botLine(bot(work = box.drop(2)), english))
-        assertEquals(BotLine(BotLineKind.Waiting, "3 等待中"), botLine(bot("error", work = box.drop(2)), traditional))
+        assertEquals(BotLine(BotLineKind.Waiting, "3 等待中"), botLine(bot("failed", work = box.drop(2)), traditional))
         // Nothing going on: the row reads as usual, its last message.
         assertNull(botLine(bot(), english))
         assertNull(botLine(bot(work = listOf(task(WorkStatus.Done), task(WorkStatus.Stopped))), english))
+    }
+
+    @Test fun `a working thread says what it does between turns as its host decides`() {
+        fun line(phase: ThreadPhase?, awaiting: ThreadAwaiting? = null) =
+            taskLine(task(WorkStatus.Working, activity = "Thinking…").copy(phase = phase, awaiting = awaiting), english)
+        assertEquals("In the background", line(ThreadPhase.Background))
+        assertEquals("Waiting for the chat's answer", line(ThreadPhase.Awaiting, ThreadAwaiting.Chat))
+        assertEquals("Waiting to resend", line(ThreadPhase.Awaiting, ThreadAwaiting.Resend))
+        assertEquals("Writing its report", line(ThreadPhase.Settling))
+        assertEquals("a turn's activity says more", "Thinking…", line(ThreadPhase.Turn))
+        assertEquals("an older host says what it did before", "Thinking…", line(null))
     }
 
     @Test fun `a waiting task says why it waits`() {
@@ -117,6 +135,8 @@ class WorkWordsTest {
         assertEquals("Follows what it works on", text(WorkWait(WaitKind.After)))
         assertEquals("Waiting: Claude Code usage near limit", text(WorkWait(WaitKind.Usage, agent = "Claude Code")))
         assertEquals("Waiting: usage near limit", text(WorkWait(WaitKind.Usage)))
+        assertEquals("Waiting: resends at 3:00 PM", waitText(task(WorkStatus.Waiting, wait = WorkWait(WaitKind.LimitReset, at = 9000)), english) { "3:00 PM" })
+        assertEquals("Waiting for a usage limit to reset", text(WorkWait(WaitKind.LimitReset)))
         assertEquals("等待中：Codex 用量接近上限", text(WorkWait(WaitKind.Usage, agent = "Codex"), tr = traditional))
         assertEquals("Waiting", text(null))
         // One that gave way says so, whatever it waits for now.
@@ -133,6 +153,24 @@ class WorkWordsTest {
         assertNull(readOnlyLine(own))
         assertEquals("Started by Cursor (MCP)", startedByLine(own.copy(startedBy = StartedBy("Cursor")), english))
         assertNull("the user's own thread says nothing", startedByLine(own, english))
+    }
+
+    @Test fun `a thread started from a group names it`() {
+        val own = task(WorkStatus.Working)
+        assertEquals("From group Crew", groupLine(own.copy(group = FromGroup("g", "Crew")), english))
+        assertNull("a task not from a group says nothing", groupLine(own, english))
+    }
+
+    @Test fun `a member's line about its task in a group is worded from its status, the title filled in after`() {
+        fun lines(status: GroupTaskStatus, summary: String? = null, title: String = "Fix login", tr: (String) -> String = english) =
+            groupTaskLines(GroupTask("m1", "t1", title, status, summary), tr)
+        assertEquals("Started: Fix login" to null, lines(GroupTaskStatus.Started))
+        assertEquals("Finished: Fix login" to "Patched auth.rs", lines(GroupTaskStatus.Done, "Patched auth.rs"))
+        assertEquals("Couldn't finish: Fix login", lines(GroupTaskStatus.Failed).first)
+        assertEquals("Stopped: Fix login", lines(GroupTaskStatus.Stopped).first)
+        assertEquals("the title is content, filled in once", "Started: Fix {title}", lines(GroupTaskStatus.Started, title = "Fix {title}").first)
+        val zh = mapOf("Finished: {title}" to "已完成：{title}")
+        assertEquals("已完成：Fix login", lines(GroupTaskStatus.Done, tr = { zh[it] ?: it }).first)
     }
 
     @Test fun `a message to a thread shows until its transcript has it, and a refused one keeps its place and why`() {
@@ -250,7 +288,7 @@ class WorkWordsTest {
         assertEquals("Needs you", outsideLine(bot("working", "Thinking…", box + needsYou), english))
         assertEquals("需要你", outsideLine(bot(work = listOf(needsYou)), traditional))
         assertEquals("Thinking…", outsideLine(bot("working", "Thinking…", box), english))
-        assertEquals("Wants to run a command", outsideLine(bot("needsInput", "Wants to run a command", box), english))
+        assertEquals("Wants to run a command", outsideLine(bot("needsYou", "Wants to run a command", box), english))
         assertEquals("1 working · 2 waiting", outsideLine(bot(work = box), english))
         // The chat works with nothing to say: its work is what there is to say.
         assertEquals("1 working · 2 waiting", outsideLine(bot("working", work = box), english))
@@ -266,14 +304,14 @@ class WorkWordsTest {
         assertEquals(listOf("working", false, "2 working", true, 2L, 250L, 901_000L),
             listOf(going.status, going.finished, going.activity, going.seenRunning, going.lastRev, going.startedAt, going.deadline))
         // A task waits on the user.
-        assertEquals("needsInput" to false, going.after(at(3, "idle", "needsInput"), "Needs you")!!.let { it.status to it.finished })
+        assertEquals("needsYou" to false, going.after(at(3, "idle", "needsYou"), "Needs you")!!.let { it.status to it.finished })
         // One task ended, others go on: no end.
         assertEquals(false, going.after(at(3, "idle", "working"), "1 working")!!.finished)
         // The box is empty and the chat idle: it ends, once, keeping when it started.
         val ended = going.after(at(4, "idle", "idle"), "")!!
         assertEquals(listOf("idle", true, 250L), listOf(ended.status, ended.finished, ended.startedAt))
         assertNull(ended.after(at(5, "working", "working"), ""))
-        assertEquals("error" to true, going.after(at(4, "error", "error"), "")!!.let { it.status to it.finished })
+        assertEquals("failed" to true, going.after(at(4, "failed", "failed"), "")!!.let { it.status to it.finished })
         // Nothing new, a state it doesn't show, or idle before it ever ran: nothing to post.
         assertNull(going.after(at(2, "idle", "idle"), ""))
         assertNull(going.after(at(3, "idle", "paused"), ""))
@@ -281,18 +319,6 @@ class WorkWordsTest {
         // An older host names no outside: the chat's own status.
         assertEquals("working" to false, watch.after(at(2, "working"), "Thinking…")!!.let { it.status to it.finished })
         assertEquals(true, going.after(at(3, "idle"), "")!!.finished)
-    }
-
-    @Test fun `a status sort puts needs you, working and waiting work first and keeps the order within each`() {
-        val idle = bot().copy(id = "idle")
-        val busy = bot(status = "working").copy(id = "busy")
-        val asks = bot(status = "needsInput").copy(id = "asks")
-        val queued = bot(work = listOf(waiting)).copy(id = "queued")
-        val idle2 = bot().copy(id = "idle2")
-        assertEquals(listOf("asks", "busy", "queued", "idle", "idle2"), sortedByStatus(listOf(idle, busy, idle2, queued, asks)).map { it.id })
-        // A working chat comes before a quiet chat whose background task works (desktop `rosterRank`, iOS `rosterLine`).
-        val background = bot(work = listOf(working)).copy(id = "background")
-        assertEquals(listOf("busy", "background"), sortedByStatus(listOf(background, busy)).map { it.id })
     }
 
     @Test fun `the background capsule says what one piece does, or names several, and hides with none`() {

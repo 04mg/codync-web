@@ -1,5 +1,6 @@
 // A pairing link (§4.1), as the iPhone app reads it (apps/ios/Kit/Sources/CodyncKit/Client/Pairing.swift):
-// `codync://pair?v=3&name=…&id=<computerId>&sk=…&bk=…&code=…&urls=a,b&cloud=…`
+// `codync://pair?v=4&name=…&id=<computerId>&sk=…&code=…&urls=a,b&cloud=…`. No mailbox key: the
+// first channel's `hello` pins it.
 
 import { computerIdOf, unb64url } from './crypto.ts'
 
@@ -9,7 +10,7 @@ export interface ChannelComputer {
   name: string
   /** Pinned Ed25519 public key (b64url): the handshake is checked against it. */
   signKey: string
-  /** Pinned X25519 key for the mailbox, only ever from the pairing link or an inner `hello` (§3.3). */
+  /** Pinned X-Wing key for the mailbox, only ever from an inner `hello` (§3.3). */
   boxKey?: string | null
   /** Direct addresses (`http://ip:port`), best first. */
   urls: string[]
@@ -42,14 +43,13 @@ export function parsePairing(text: string, options: { allowLocalCloud?: boolean 
   const target = url.host || url.pathname.replace(/^\/+/, '')
   if (!SCHEMES.has(url.protocol) || target !== 'pair') throw new PairingProblem("That isn't a Codync pairing code.")
   const q = url.searchParams
-  if (q.get('v') !== '3') throw new PairingProblem('Update Codync on your computer, then show a new pairing code.')
+  if (q.get('v') !== '4') throw new PairingProblem('Update Codync on your computer, then show a new pairing code.')
   const invalid = new PairingProblem('This pairing code is damaged. Show a new one on your computer.')
   const id = q.get('id') ?? ''
   const sk = q.get('sk') ?? ''
-  const bk = q.get('bk') ?? ''
   const code = q.get('code') ?? ''
   try {
-    if (unb64url(sk).length !== 32 || unb64url(bk).length !== 32 || unb64url(code).length !== 16) throw invalid
+    if (unb64url(sk).length !== 32 || unb64url(code).length !== 16) throw invalid
     if (computerIdOf(unb64url(sk)) !== id) throw invalid
   } catch {
     throw invalid
@@ -62,7 +62,7 @@ export function parsePairing(text: string, options: { allowLocalCloud?: boolean 
     cloud = rawCloud.replace(/\/+$/, '')
   }
   if (!urls.length && !cloud) throw invalid
-  return { computer: { id, name: q.get('name') || 'My computer', signKey: sk, boxKey: bk, urls, cloud }, code }
+  return { computer: { id, name: q.get('name') || 'My computer', signKey: sk, boxKey: null, urls, cloud }, code }
 }
 
 /** Valid direct addresses, once each, the best `MAX_URLS`. */

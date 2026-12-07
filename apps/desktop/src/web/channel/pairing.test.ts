@@ -8,14 +8,15 @@ import { channelURL, directURLs, parsePairing, PairingProblem, relayURLs } from 
 const sk = ed25519.getPublicKey(ed25519.utils.randomSecretKey())
 const id = computerIdOf(sk)
 const link = (extra: Record<string, string> = {}) => {
-  const q = new URLSearchParams({ v: '3', name: 'Studio', id, sk: b64url(sk), bk: b64url(random(32)), code: b64url(random(16)), urls: 'http://10.0.0.2:19222,http://10.0.0.2:19222,ftp://x', cloud: 'https://api.codync.dev/', ...extra })
+  const q = new URLSearchParams({ v: '4', name: 'Studio', id, sk: b64url(sk), code: b64url(random(16)), urls: 'http://10.0.0.2:19222,http://10.0.0.2:19222,ftp://x', cloud: 'https://api.codync.dev/', ...extra })
   return `codync://pair?${q}`
 }
 
-test('reads a v3 link', () => {
+test('reads a v4 link', () => {
   const p = parsePairing(`  ${link()}\n`)
   assert.equal(p.computer.id, id)
   assert.equal(p.computer.name, 'Studio')
+  assert.equal(p.computer.boxKey, null)
   assert.deepEqual(p.computer.urls, ['http://10.0.0.2:19222'])
   assert.equal(p.computer.cloud, 'https://api.codync.dev')
   assert.equal(p.code.length, 22)
@@ -23,7 +24,7 @@ test('reads a v3 link', () => {
 
 test('refuses what the apps refuse', () => {
   assert.throws(() => parsePairing('https://codync.dev'), PairingProblem)
-  assert.throws(() => parsePairing(link({ v: '2' })), /Update Codync/)
+  assert.throws(() => parsePairing(link({ v: '3' })), /Update Codync/)
   assert.throws(() => parsePairing(link({ id: 'AAAAAAAAAAAAAAAAAAAAAA' })), /damaged/)
   assert.throws(() => parsePairing(link({ code: 'short' })), /damaged/)
   assert.throws(() => parsePairing(link({ cloud: 'http://api.codync.dev' })), /damaged/)

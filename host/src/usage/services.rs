@@ -331,10 +331,14 @@ pub fn set_order(hub: &Hub, ids: &[String]) -> Result<()> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Provider, near_limit};
+    use super::super::{Provider, above};
     use super::*;
     use crate::remote::identity::Identity;
     use crate::store::{BotConfig, Fallback};
+
+    fn near_limit(hub: &Hub, cfg: &BotConfig) -> bool {
+        above(hub, cfg, 75.0)
+    }
 
     pub(in crate::usage) fn hub() -> std::sync::Arc<Hub> {
         let dir = std::env::temp_dir().join(format!("codync-usage-{}", uuid::Uuid::new_v4()));
@@ -477,7 +481,7 @@ pub(super) mod tests {
         let on_profile = BotConfig { login_profile: Some("a1".into()), ..bot("b2", "claude", None) };
         assert!(near_limit(&hub, &on_profile));
         assert!(!near_limit(&hub, &bot("b1", "claude", None)), "the default login has room");
-        let reset = |profile| reset_time(&hub.usage.locked(), "claude", profile, now);
+        let reset = |profile| reset_time(&hub.usage.locked(), "claude", profile, None, now);
         assert_eq!(reset(Some("a1")), None, "not used up yet");
         statusline(Some("a1"), 100);
         assert_eq!(reset(Some("a1")), Some(resets * 1000));

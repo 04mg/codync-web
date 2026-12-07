@@ -3,7 +3,8 @@
 // 1.5 s, otherwise the cloud relay. Inner RPC multiplexes calls and streams over one channel; the
 // relay adds presence and the offline mailbox. Reconnects by itself until `shutdown()`.
 
-import { b64url, type ChannelKeys, type DeviceSigner, FrameCodec, FrameError, Handshake, IdentityChanged, offerId, sealMailbox, signRequest, unb64url } from './crypto.ts'
+import type { VersionRefusal } from '../../shared/ipc.ts'
+import { b64url, type ChannelKeys, type DeviceSigner, FrameCodec, FrameError, Handshake, IdentityChanged, offerId, sealMailbox, signRequest, unb64url, XWING_PUBLIC } from './crypto.ts'
 import { type ChannelComputer, channelURL, directURLs, isCloudURL, relayURLs } from './pairing.ts'
 import { ChannelSocket, type Route, type SocketClose, SocketRefused, type SocketEnvironment } from './socket.ts'
 
@@ -12,6 +13,7 @@ export type LinkState =
   | { kind: 'ready'; route: Route }
   | { kind: 'hostOffline'; lastSeen: number | null }
   | { kind: 'unauthorized'; message: string }
+  | { kind: 'refused'; versionRefusal: VersionRefusal }
   | { kind: 'failed'; message: string }
 
 /** A failed call or stream: an HTTP-like status (0 when the link, not the request, failed). */
@@ -19,10 +21,13 @@ export class ChannelError extends Error {
   readonly status: number
   /** The relay says the computer is offline (since `lastSeen`, ms). */
   readonly offline: { lastSeen: number | null } | null
-  constructor(status: number, message: string, offline: { lastSeen: number | null } | null = null) {
+  /** The computer turned the channel's handshake down for a version (`reject unsupportedVersion`, or close 4400). */
+  readonly versionRefusal: VersionRefusal | null
+  constructor(status: number, message: string, offline: { lastSeen: number | null } | null = null, versionRefusal: VersionRefusal | null = null) {
     super(message)
     this.status = status
     this.offline = offline
+    this.versionRefusal = versionRefusal
   }
 
   static unreachable() {
@@ -33,6 +38,20 @@ export class ChannelError extends Error {
 export type MailboxEvent = { kind: 'delivered' | 'expired'; nonce: string } | { kind: 'failed'; nonce: string; code: string }
 
 export const UPGRADE_REQUIRED = 'Update Codync on your computer to keep using it from here.'
+
+function versionRefusalOf(m: Record<string, unknown>): VersionRefusal {
+  const text = (value: unknown) => (typeof value === 'string' && value ? value : null)
+  return { version: text(m.version), minApp: text(m.minApp) }
+}
+
+function hasXWingBoxKey(key: string | null | undefined): boolean {
+  if (!key) return false
+  try {
+    return unb64url(key).length === XWING_PUBLIC
+  } catch {
+    return false
+  }
+}
 
 /** How one connection attempt ended. */
 type Outcome =
@@ -324,7 +343,7 @@ export class ChannelTransport {
         // The computer couldn't confirm the account's approval lately; it may again.
         return { kind: 'wait', state: { kind: 'failed', message: message ?? "Your computer couldn't confirm this device's access. Retrying." } }
       case 'unsupportedVersion':
-        return { kind: 'stop', state: { kind: 'failed', message: UPGRADE_REQUIRED } }
+        return { kind: 'stop', state: { kind: 'refused', versionRefusal: versionRefusalOf(m) } }
       case 'pairingClosed':
         return { kind: 'stop', state: { kind: 'failed', message: message ?? 'This pairing code expired. Show a new one on the computer.' } }
       default:
@@ -371,7 +390,7 @@ export class ChannelTransport {
       case 4410:
         return { kind: 'stop', state: { kind: 'failed', message: 'This pairing code expired. Show a new one on the computer.' } }
       case 4400:
-        return { kind: 'stop', state: { kind: 'failed', message: UPGRADE_REQUIRED } }
+        return { kind: 'stop', state: { kind: 'refused', versionRefusal: { version: null, minApp: null } } }
       case 4100:
         // Paired: pairing mode is done; otherwise reconnect normally.
         return this.pairingCode ? { kind: 'stop', state: { kind: 'failed', message: 'Paired.' } } : { kind: 'again' }
@@ -517,11 +536,7 @@ export class ChannelTransport {
     if ((hello.computerId != null && hello.computerId !== this.computer.id) || (hello.signKey != null && hello.signKey !== this.computer.signKey)) return
     const c: ChannelComputer = { ...this.computer }
     if (typeof hello.name === 'string' && hello.name) c.name = hello.name
-    if (typeof hello.boxKey === 'string') {
-      try {
-        if (unb64url(hello.boxKey).length === 32) c.boxKey = hello.boxKey
-      } catch {}
-    }
+    if (typeof hello.boxKey === 'string' && hasXWingBoxKey(hello.boxKey)) c.boxKey = hello.boxKey
     if (Array.isArray(hello.urls)) c.urls = directURLs(hello.urls)
     c.cloud = typeof hello.cloud === 'string' && isCloudURL(hello.cloud, this.allowLocalCloud) ? hello.cloud.replace(/\/+$/, '') : null
     if (typeof hello.device === 'string') c.device = hello.device
@@ -541,6 +556,7 @@ export class ChannelTransport {
       if (s.kind === 'ready' && this.link?.codec) return
       if (s.kind === 'hostOffline') throw new ChannelError(0, 'Your computer is offline.', { lastSeen: s.lastSeen })
       if (s.kind === 'unauthorized') throw new ChannelError(401, s.message)
+      if (s.kind === 'refused') throw new ChannelError(426, UPGRADE_REQUIRED, null, s.versionRefusal)
       if (s.kind === 'failed' && this.stopped) throw new ChannelError(s.message === UPGRADE_REQUIRED ? 426 : 0, s.message)
       const left = deadline - Date.now()
       if (left <= 0) throw ChannelError.unreachable()
@@ -627,9 +643,9 @@ export class ChannelTransport {
 
   // MARK: mailbox (§6.4, §7.4)
 
-  /** Whether a message can wait in the relay for this computer: it's offline and its box key is pinned. */
+  /** Whether a message can wait in the relay for this computer: it's offline and its X-Wing box key is pinned. */
   get canQueue() {
-    return this.state.kind === 'hostOffline' && this.link?.route === 'relay' && !!this.computer.boxKey && !this.pairingCode
+    return this.state.kind === 'hostOffline' && this.link?.route === 'relay' && hasXWingBoxKey(this.computer.boxKey) && !this.pairingCode
   }
 
   /** Seals a `send` and leaves it in the relay's mailbox until the computer comes back. */

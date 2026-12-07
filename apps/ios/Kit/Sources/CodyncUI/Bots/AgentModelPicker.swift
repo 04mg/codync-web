@@ -20,8 +20,11 @@ struct AgentModelPicker: View {
     var command: Binding<String?>?
     var installHint: String?
     var restLine: String?
-    /// Retry model list, for the rows that read the same list (Permissions).
-    var onReload: (() -> Void)?
+    /// The mode the bot works in (its permissions, `ModeMenu`); nil for a fallback's or the threads' agent, which run
+    /// in the bot's.
+    var mode: Binding<String?>?
+    /// When the bot's chat is summarized, where Codync can do it (the bot's own agent only).
+    var compaction: Binding<CompactionThreshold>?
     /// Starts open on its choices (a fallback just added).
     var expanded = false
     private enum Stage { case closed, agents, models, settings }
@@ -72,7 +75,9 @@ struct AgentModelPicker: View {
             option.isReasoning && !option.values.isEmpty ? option.values[option.restingLevel(options[option.id])].name
                 : option.values.first { $0.id == (options[option.id] ?? option.default) }?.name
         }
-        return ([agentName, modelName] + settings + (fastMode?.wrappedValue == true ? ["Fast"] : [])).joined(separator: " · ")
+        let permissions = mode.map { ModeChoice.choices(mode: $0.wrappedValue, catalog: models.catalog).selected.shownLabel }
+        return ([agentName, modelName] + settings + (fastMode?.wrappedValue == true ? ["Fast"] : []) + [permissions].compactMap(\.self))
+            .joined(separator: " · ")
     }
 
     private func open(_ next: Stage) {
@@ -139,6 +144,7 @@ struct AgentModelPicker: View {
                 if showsFastMode, let fastMode {
                     SwitchRow("Fast mode", detail: bot?.fastModeRefusal, isOn: fastMode)
                 }
+                PanelMenus(compaction: compaction, bot: bot, mode: mode, catalog: models.catalog)
                 if let error = selectedModel?.optionsError { Text(error).font(.caption).foregroundStyle(Palette.warning) }
                 if let failure = models.failure { Text(L10n.tr(failure)).font(.caption).foregroundStyle(Palette.warning) }
                 if fastMode != nil {
@@ -220,7 +226,6 @@ struct AgentModelPicker: View {
         ZStack {
             IconButton(models.failure == nil ? "Refresh model list" : "Retry model list", systemImage: "arrow.clockwise") {
                 models.retry += 1
-                onReload?()
             }
             .opacity(models.loading ? 0 : 1)
             .disabled(models.loading)
@@ -264,10 +269,19 @@ private struct ScrollEdges: ViewModifier {
             }
             .mask {
                 VStack(spacing: 0) {
-                    LinearGradient(colors: [.black.opacity(more.contains(.top) ? 0 : 1), .black], startPoint: .top, endPoint: .bottom).frame(height: 32)
+                    LinearGradient(gradient: Self.fade(more.contains(.top)), startPoint: .top, endPoint: .bottom).frame(height: 48)
                     Color.black
-                    LinearGradient(colors: [.black, .black.opacity(more.contains(.bottom) ? 0 : 1)], startPoint: .top, endPoint: .bottom).frame(height: 32)
+                    LinearGradient(gradient: Self.fade(more.contains(.bottom)), startPoint: .bottom, endPoint: .top).frame(height: 48)
                 }
             }
+    }
+
+    /// From the edge inward: nothing at the edge easing up to whole along a smoothstep, flat at both ends, so the fade
+    /// has no visible start or end (a linear ramp shows a band); whole throughout when there is nothing past it.
+    private static func fade(_ on: Bool) -> Gradient {
+        Gradient(stops: (0...10).map { step in
+            let t = Double(step) / 10
+            return .init(color: .black.opacity(on ? t * t * (3 - 2 * t) : 1), location: t)
+        })
     }
 }

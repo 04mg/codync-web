@@ -143,6 +143,7 @@ const bridge: CodyncBridge = {
     openBot: (ref) => ipcRenderer.send('island:openBot', ref),
     newBot: () => ipcRenderer.send('island:newBot'),
     openApp: () => ipcRenderer.send('island:openApp'),
+    track: (event) => ipcRenderer.send('island:track', event),
   },
   cloud: {
     request: (method, path, body, signed) => ipcRenderer.invoke('cloud:request', method, path, body, signed),
@@ -175,6 +176,7 @@ const bridge: CodyncBridge = {
     remoteKeyboard: (on) => ipcRenderer.send('app:remoteKeyboard', on),
     pickFiles: () => ipcRenderer.invoke('app:pickFiles'),
     pickExport: () => ipcRenderer.invoke('app:pickExport'),
+    saveExport: () => ipcRenderer.invoke('app:saveExport'),
     readClipboardFiles: () => ipcRenderer.invoke('app:clipboardFiles'),
     setTraySummary: (summary: TraySummary) => ipcRenderer.send('app:traySummary', summary),
     showWindow: () => ipcRenderer.send('app:showWindow'),

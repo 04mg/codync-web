@@ -127,6 +127,7 @@ export async function installBridge() {
       openBot() {},
       newBot() {},
       openApp() {},
+      track() {},
     },
     cloud: {
       request: (method, path, body, signed) => account.cloudRequest(method, path, body, signed),
@@ -150,8 +151,9 @@ export async function installBridge() {
       },
       copy: (text) => void navigator.clipboard?.writeText(text).catch(() => {}),
       pickFiles,
-      // A bot export is read from a path on the computer itself: import with `codync-host import` there.
+      // A bot export is read/written on the computer itself: use `codync-host` there.
       pickExport: async () => null,
+      saveExport: async () => null,
       readClipboardFiles,
       setTraySummary() {},
       showWindow: () => window.focus(),

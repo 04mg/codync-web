@@ -78,14 +78,66 @@ extension BotStore {
     }
 
     public func stop(_ botId: String) { perform(replay: true) { try await $0.stop(botId) } }
-    public func newSession(_ botId: String) { perform { try await $0.newSession(botId) } }
+    public func newSession(_ botId: String, via: NewSessionVia = .menu) { perform { try await $0.newSession(botId, via: via) } }
+
+    /// Whether the computer's host rewinds a chat (`rewindHost`); false before hello.
+    public var rewinds: Bool { (hostVersion?.version).map { !AppVersion.isBelow($0, rewindHost) } ?? false }
+
+    /// Whether a rewind to `entry` (in `thread`, else the bot's chat) can take the bot's folder back too.
+    public func rewindPoint(_ entry: Entry, in thread: WorkThread?) async -> Bool {
+        let point = try? await withLink {
+            try await $0.rewindPoint(botId: thread?.botId ?? entry.botId, entryId: entry.id, taskId: thread?.taskId)
+        }
+        return point ?? false
+    }
+
+    /// Takes the chat back to the user's `entry` (`rewind`): sync takes it and what followed out of every client, and
+    /// its text goes back to the message box, before an unsent draft. With `folder` the bot's folder goes back too; the
+    /// dialog says when it couldn't.
+    public func rewind(_ entry: Entry, folder: Bool, in thread: WorkThread?) {
+        let draftKey = thread?.draftKey ?? entry.botId
+        perform { client in
+            let done = try await client.rewind(botId: thread?.botId ?? entry.botId, entryId: entry.id,
+                                               taskId: thread?.taskId, folder: folder)
+            self.setComposerDraft(done.refilled(keeping: self.composerDraft(for: draftKey)), for: draftKey)
+            switch done.folder {
+            case .unavailable:
+                self.lastError = L10n.tr("The chat was rewound. The bot's folder has no saved version from then, so it stayed as it is.")
+            case .failed: self.lastError = L10n.tr("The chat was rewound, but the bot's folder couldn't go back.")
+            case .kept, .restored: break
+            }
+        }
+    }
     /// A call's audio is on: the lead speaks first, on the call (an older host, which has no lead, never gets this).
     public func callStarted(_ botId: String, call: String) {
         guard bots[botId]?.lead == true else { return }
         perform { try await $0.callStarted(botId, call: call) }
     }
-    /// The bot's own agent again, off the fallback it runs on.
-    public func switchBack(_ botId: String) { perform(replay: true) { try await $0.switchBack(botId) } }
+    /// The head of the chain again, off the fallback it runs on: the bot's own agent, or with `taskId` that thread's.
+    public func switchBack(_ botId: String, taskId: String? = nil) {
+        perform(replay: true) { try await $0.switchBack(botId, taskId: taskId) }
+    }
+
+    /// The scheduled resend (`Resend`) of `botId`'s chat doesn't go.
+    public func cancelResend(_ botId: String) { perform(replay: true) { try await $0.cancelResend(botId) } }
+
+    /// Whether a bot chat's message box picks with `setChatModel` (else it saves the bot); false before hello.
+    public var picksChatModel: Bool { hello?.chatModel == true }
+
+    /// The bot chat's message box pick (`setChatModel`); its answer is the bot as it is now. Not replayed: the next
+    /// pick sends its own.
+    public func setChatModel(_ botId: String, pick: ThreadPick) async throws {
+        let bot = try await withLink { try await $0.setChatModel(botId: botId, pick: pick) }
+        _ = putHostBot(bot)
+    }
+
+    /// Whether a thread the user picked an agent for can follow its bot again here; false before hello.
+    public var followsBot: Bool { hello?.threadFollow == true }
+
+    /// `botId`'s task `taskId` runs on its bot's agent, login and model again; sync brings its row with it.
+    public func followBot(_ botId: String, taskId: String) {
+        perform(replay: true) { try await $0.followBot(botId: botId, taskId: taskId) }
+    }
 
     // MARK: dev servers
 
@@ -255,6 +307,25 @@ extension BotStore {
         Task { await attempt(replay: true, undo: { show(before) }) { try await $0.setLead(bot.id) } }
     }
 
+    /// Turns the bot's use of its default project's agent settings on or off from its settings; a refusal turns the
+    /// switch back.
+    public func setProjectSettings(_ bot: Bot, on: Bool) {
+        let before = bots[bot.id]?.projectSettings
+        bots[bot.id]?.projectSettings?.state = on ? .on : .off
+        Task {
+            await attempt(replay: true, undo: { self.bots[bot.id]?.projectSettings = before }) {
+                self.putHostBot(try await $0.setProjectSettings(bot.id, on: on))
+            }
+        }
+    }
+
+    /// Answers the chat's project settings offer `entry`, which shows its spinner meanwhile.
+    public func answerProjectSettings(_ entry: Entry, on: Bool) {
+        answer(entry, on ? "on" : "off") {
+            self.putHostBot(try await $0.setProjectSettings(entry.botId, on: on, via: "offer"))
+        }
+    }
+
     public func setHidden(_ bot: Bot, _ hidden: Bool) {
         var d = BotDraft(bot)
         d.hidden = hidden
@@ -302,7 +373,7 @@ extension BotStore {
         answer(entry, "handoff") { try await $0.keepConversation(entryId: entry.id) }
     }
 
-    /// Continue on a chain stopped at its handoff limit: the bot gets "Continue" from the user; the notice's update
+    /// Continue on a chain paused near its usage limit: the bot gets "Continue" from the user; the notice's update
     /// drops the button.
     public func continueChain(_ entry: Entry) {
         answer(entry, "continue") { try await $0.continueChain(entryId: entry.id) }
@@ -312,21 +383,6 @@ extension BotStore {
     public func retryRoutineRun(_ entry: Entry) {
         guard let runId = entry.data.runId else { return }
         answer(entry, "retry") { try await $0.retryRoutineRun(botId: entry.botId, runId: runId) }
-    }
-
-    public func setFastMode(_ bot: Bot, _ fastMode: Bool) {
-        var d = BotDraft(bot)
-        d.fastMode = fastMode
-        bots[bot.id]?.fastMode = fastMode
-        perform(replay: true) { _ = try await $0.updateBot(d) }
-    }
-
-    /// The composer's `/fast`: the bot's Fast mode flips; in a group, every member that shows it
-    /// goes to the opposite of the group's state.
-    public func toggleFastMode(_ bot: Bot) {
-        guard bot.isGroup else { return setFastMode(bot, !bot.fastMode) }
-        let group = GroupFastMode(members(of: bot))
-        for member in group.members { setFastMode(member, group.state == .off) }
     }
 
     // MARK: roster order
@@ -345,6 +401,32 @@ extension BotStore {
     public func setAutoOrder(_ on: Bool) {
         hello?.autoOrder = on
         Task { await attempt(replay: true, undo: { self.hello?.autoOrder = !on }) { try await $0.setAutoOrder(on) } }
+    }
+
+    /// Whether this computer's bot-started threads show their status marks in the Threads list (`knownBotThreadStatus`),
+    /// hidden while unknown.
+    public var showsBotThreadStatus: Bool { knownBotThreadStatus ?? false }
+
+    /// *Show bot threads' status* as far as known: its switch (off by default), always on an older host, which has none
+    /// and hides nothing; before its hello, as the mirror last saved it; nil while neither says, which the cache keeps.
+    var knownBotThreadStatus: Bool? { hello.map { $0.botThreadStatus ?? true } ?? cachedBotThreadStatus }
+
+    /// *Show bot threads' status*, kept by the computer for every device of the account; a refusal puts back what it had.
+    public func setBotThreadStatus(_ on: Bool) {
+        let before = hello?.botThreadStatus
+        hello?.botThreadStatus = on
+        Task { await attempt(replay: true, undo: { self.hello?.botThreadStatus = before }) { try await $0.setBotThreadStatus(on) } }
+    }
+
+    /// Whether a message every agent was out of usage for goes out again on its own once a limit resets: its switch
+    /// (on by default); nil where the computer has none (an older host) or before its hello.
+    public var autoResend: Bool? { hello.flatMap { $0.autoResend } }
+
+    /// *Resend when the limit resets*, kept by the computer for every device; a refusal puts back what it had.
+    public func setAutoResend(_ on: Bool) {
+        let before = hello?.autoResend
+        hello?.autoResend = on
+        Task { await attempt(replay: true, undo: { self.hello?.autoResend = before }) { try await $0.setAutoResend(on) } }
     }
 
     /// How many days after a thread last finished this computer deletes it, 0 never; the older threads listed start
@@ -368,28 +450,6 @@ extension BotStore {
     /// The user's name for this computer, empty for its hostname.
     public func setComputerName(_ name: String) {
         Task { await attempt { self.hello?.name = try await $0.setComputerName(name) } }
-    }
-
-    /// One place up (-1) or down (+1) among the bots it moves with (`isRosterPeer`: its band and, below the top, its section; VoiceOver).
-    public func move(_ botId: String, by offset: Int) {
-        guard let bot = bots[botId] else { return }
-        var peers = roster.filter { $0.isRosterPeer(of: bot) }.map(\.id)
-        guard let i = peers.firstIndex(of: botId), peers.indices.contains(i + offset) else { return }
-        peers.swapAt(i, i + offset)
-        drop(botId, in: peers)
-    }
-
-    /// A drop of `botId` where `order` (the rows on screen, top first) puts it among the bots it
-    /// moves with; every other bot keeps its place. Dropped among others (another section, the
-    /// pinned bots), it goes first or last of its own. Nothing moves unless `order` holds all of them.
-    public func drop(_ botId: String, in order: [String]) {
-        guard let bot = bots[botId] else { return }
-        let ids = roster.map(\.id)
-        let isPeer = { (id: String) in self.bots[id]?.isRosterPeer(of: bot) == true }
-        let placed = order.filter(isPeer)
-        guard Set(placed) == Set(ids.filter(isPeer)) else { return }
-        var next = placed.makeIterator()
-        reorder(ids.map { isPeer($0) ? next.next() ?? $0 : $0 })
     }
 
     // MARK: sections
@@ -589,6 +649,13 @@ extension BotStore {
     public func refreshNetwork() async {
         guard !retired, let client else { return }
         if let view = try? await client.networkView(), !Task.isCancelled { network = view }
+    }
+
+    /// Sets the computer's limit on a session's wakes by push at once; put back when the host refuses it.
+    public func setSessionWakes(_ limit: Limit) async {
+        let before = network?.sessionWakes
+        network?.sessionWakes = limit
+        await attempt(undo: { self.network?.sessionWakes = before }) { try await $0.setSessionWakes(limit) }
     }
 
     /// Renames one of the account's cloud assistants; the network is read again.

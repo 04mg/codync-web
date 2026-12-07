@@ -348,6 +348,8 @@ async fn a_session_sends_to_another_only_as_its_rows_for_that_address_say() {
     use codync_network::AgentKind::{ClaudeCode, Codex};
     let f = Fixture::new();
     let hub = &f.hub;
+    let limit = crate::store::Limit { on: true, at: 12 };
+    crate::network::sessions::set_wake_limit(&hub.store, limit).unwrap();
     let (claude, codex) = (session(ClaudeCode, "s1"), session(Codex, "t1"));
     local_call(hub, &codex, None, "whoami", &json!({})).await.unwrap();
     let hi = json!({"botId": "api-codex", "message": "hi"});
@@ -370,6 +372,8 @@ async fn sessions_mail_each_other_and_read_it_once() {
     use codync_network::AgentKind::{ClaudeCode, Codex};
     let f = Fixture::new();
     let hub = &f.hub;
+    let limit = crate::store::Limit { on: true, at: 12 };
+    crate::network::sessions::set_wake_limit(&hub.store, limit).unwrap();
     let (claude, codex) = (session(ClaudeCode, "s1"), session(Codex, "t1"));
     let me = local_call(hub, &codex, None, "whoami", &json!({})).await.unwrap();
     assert_eq!((&me["address"], &me["kind"], &me["tier"]), (&json!("api-codex"), &json!("codex"), &json!("pull")));
@@ -428,6 +432,12 @@ async fn the_cloud_answers_who_it_is_and_an_older_cloud_is_refused() {
     assert_eq!(call(hub, "user_1", "check_inbox", &json!({})).await["result"]["count"], 0);
     let old = json!({"t": "assistant.call", "id": "c", "user": "user_1", "tool": "list_bots", "args": {}});
     refused(&answer(hub, &old).await, "older than this computer's Codync");
+    // Counted apart from other failures, so a cloud deployed after its hosts shows in analytics (#741).
+    let app = App { client: None, address: None, label: None };
+    let done = cloud_call(hub, "user_1", &app, "list_bots", &json!({})).await;
+    assert!(matches!(cloud_outcome(&done), ToolOutcome::OldCloud));
+    let other: Result<Value> = Err(anyhow::anyhow!(OFF));
+    assert!(matches!(cloud_outcome(&other), ToolOutcome::Failed));
     f.shutdown().await;
 }
 
@@ -573,6 +583,8 @@ async fn a_hook_tells_its_session_of_new_mail_once() {
     use codync_network::AgentKind::{ClaudeCode, Codex};
     let f = Fixture::new();
     let hub = &f.hub;
+    let limit = crate::store::Limit { on: true, at: 12 };
+    crate::network::sessions::set_wake_limit(&hub.store, limit).unwrap();
     let (claude, codex) = (session(ClaudeCode, "s1"), session(Codex, "t1"));
     assert_eq!(
         hook(hub, Codex, "t1", HookAsk::default()).await.unwrap(),
@@ -613,10 +625,13 @@ async fn a_hook_tells_its_session_of_new_mail_once() {
 #[tokio::test]
 async fn a_push_waits_for_a_letter_and_wakes_a_session_only_so_often() {
     use crate::chat::team::mailbox::{HookAsk, hook};
-    use crate::network::sessions::{Tier, WAKES_PER_HOUR};
+    use crate::network::sessions::Tier;
+    const WAKES_PER_HOUR: usize = 12;
     use codync_network::AgentKind::{ClaudeCode, Codex};
     let f = Fixture::new();
     let hub = &f.hub;
+    let limit = crate::store::Limit { on: true, at: 12 };
+    crate::network::sessions::set_wake_limit(&hub.store, limit).unwrap();
     let (claude, codex) = (session(ClaudeCode, "s1"), session(Codex, "t1"));
     local_call(hub, &claude, None, "whoami", &json!({})).await.unwrap();
     let push = |told: Option<String>, secs: u64| async move {

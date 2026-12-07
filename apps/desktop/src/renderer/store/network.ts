@@ -1,3 +1,4 @@
+import type { Limit } from '@shared/limits'
 import type { AccessLevel, AccessRow, Network, NetworkRule, NetworkView } from '@shared/network'
 import { accessTable, changedRow, withRow } from '../lib/access-rules'
 import type { BotStore } from './bot-store'
@@ -20,9 +21,8 @@ async function call<T>(store: BotStore, method: string, body: object = {}, timeo
 export async function refreshNetwork(store: BotStore) {
   try {
     store.setNetwork(await call<NetworkView>(store, 'networkView'))
-  } catch {
-    // A host without the network screens, or one that went away: the next connection reads it again.
-  }
+  // eslint-disable-next-line no-restricted-syntax -- a host without the network screens, or one that went away: the next connection reads it again
+  } catch {}
 }
 
 async function changing<T>(store: BotStore, work: () => Promise<T>): Promise<T> {
@@ -76,4 +76,16 @@ export const network = {
   /** A cloud assistant's address is the account's: the host changes it there, for every computer. */
   renameAssistant: (store: BotStore, clientId: string, name: string) => changing(store, () => call(store, 'renameAssistant', { clientId, name })),
   forgetAssistant: (store: BotStore, clientId: string) => changing(store, () => call(store, 'forgetAssistant', { clientId })),
+  /** The computer's limit on a session's wakes by push: shown at once, put back if the host refuses it. */
+  setSessionWakes: async (store: BotStore, limit: Limit) => {
+    const view = store.network
+    if (!view) return
+    store.setNetwork({ ...view, sessionWakes: limit })
+    try {
+      await call(store, 'setSessionWakes', limit)
+    } catch (e) {
+      if (store.network) store.setNetwork({ ...store.network, sessionWakes: view.sessionWakes })
+      throw e
+    }
+  },
 }

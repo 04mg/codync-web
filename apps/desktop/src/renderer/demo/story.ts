@@ -10,12 +10,23 @@ import type { WorkStatus } from '@shared/work'
 const CWD = '/Users/demo/code/pace'
 
 export type SeedBot = Pick<Bot, 'id' | 'name' | 'description' | 'avatarColor' | 'avatarShape' | 'backend' | 'model'> &
-  Partial<Pick<Bot, 'kind' | 'members' | 'permission' | 'status' | 'activity' | 'unread'>>
+  Partial<Pick<Bot, 'kind' | 'members' | 'mode' | 'status' | 'activity' | 'unread' | 'projectSettings'>>
 
 const bots: SeedBot[] = [
-  { id: 'pacer', name: 'Pacer', description: 'Owns the pace math', avatarColor: 'orange', avatarShape: 'squircle', backend: 'claude', model: 'opus', permission: 'ask', status: 'needsInput', activity: 'Needs approval: Edit src/pace.js', unread: 1 },
+  { id: 'pacer', name: 'Pacer', description: 'Owns the pace math', avatarColor: 'orange', avatarShape: 'squircle', backend: 'claude', model: 'opus', mode: 'default', status: 'needsYou', activity: 'Needs approval: Edit src/pace.js', unread: 1 },
   { id: 'scout', name: 'Scout', description: 'Finds things in the repo and builds them', avatarColor: 'green', avatarShape: 'cloud', backend: 'codex', model: null, unread: 1 },
-  { id: 'reviewer', name: 'Reviewer', description: 'Reviews every change before it ships', avatarColor: 'violet', avatarShape: 'blob', backend: 'claude', model: 'sonnet', unread: 1 },
+  {
+    id: 'reviewer', name: 'Reviewer', description: 'Reviews every change before it ships', avatarColor: 'violet', avatarShape: 'blob', backend: 'claude', model: 'sonnet', unread: 1,
+    // Not asked yet about the project's agent settings: its chat has the offer (`projectSettingsOffer`).
+    projectSettings: {
+      project: CWD, state: 'ask',
+      files: [
+        { path: 'CLAUDE.md', name: 'CLAUDE.md', agent: 'claude', category: 'instructions', status: 'linked' },
+        { path: '.claude/skills/release', name: 'release', agent: 'claude', category: 'skills', status: 'linked' },
+        { path: '.mcp.json', name: '.mcp.json', agent: 'claude', category: 'mcp', status: 'linked', servers: [{ name: 'postgres', as: 'postgres' }, { name: 'memory', as: 'project-memory' }] },
+      ],
+    },
+  },
   { id: 'relay', name: 'Relay', description: 'Writes the release notes', avatarColor: 'blue', avatarShape: 'tablet', backend: 'codex', model: null, unread: 1 },
   { id: 'ship', kind: 'group', members: ['pacer', 'scout', 'reviewer'], name: 'Ship room', description: 'Getting weeklyTotals out', avatarColor: 'gray', avatarShape: 'blob', backend: '', model: null },
 ]
@@ -71,7 +82,14 @@ const isoWeekPatch = [
 const relaySummary = reply('l2', 'relay', 'relay', 40, 'Added `weeklyTotals` to group run distance and time by ISO week, with a test for the 2026 to 2027 rollover. Reviewer found no blockers. An invalid-date guard is being added in Ship room.')
 const scoutGuard = reply('g3', 'ship', 'scout', 19, 'Added the guard: `weeklyTotals` now throws a `RangeError` on an invalid date, and all 5 tests pass. Weeks are still grouped in UTC, so say if they should follow the runner\'s local time instead.')
 
+/** The offer a new bot gets when its default project has agent settings of its own. */
+const projectSettingsOffer: SeedEntry = {
+  id: 'r0', botId: 'reviewer', kind: 'notice', at: 240,
+  data: { style: 'info', projectSettings: CWD, text: "pace has its own agent settings: CLAUDE.md, .claude/skills/release, .mcp.json. Use them in this chat? Codync links them into the bot's folder, so edits in the project apply here too." },
+}
+
 const entries: SeedEntry[] = [
+  projectSettingsOffer,
   // Scout builds weeklyTotals.
   user('s1', 'scout', 58, 'Add a weeklyTotals(runs) helper that sums distance and time per ISO week, with a test.'),
   thought('s2', 'scout', 58, 'isoWeek already lives in src/pace.js, so weeklyTotals can key on it and stay small.'),
@@ -111,9 +129,9 @@ const entries: SeedEntry[] = [
       title: 'Edit src/pace.js', toolKind: 'edit', cwd: CWD, status: 'pending', selected: undefined, author: 'pacer',
       diffs: [{ path: 'src/pace.js', added: 2, removed: 1, isNew: false, startLine: 4, patch: isoWeekPatch }],
       options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
-        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        { optionId: 'allow', name: 'Yes', kind: 'allow_once' },
+        { optionId: 'always', name: 'Yes, allow all edits during this session', kind: 'allow_always' },
+        { optionId: 'deny', name: 'No', kind: 'reject_once' },
       ],
     },
   },
@@ -157,6 +175,8 @@ export interface SeedThread {
   routine?: string
   result?: string
   said: { kind: 'user' | 'agent'; text: string }[]
+  /** A plan thread's saved plan: it lists in its group under a Plans label (marked on its row elsewhere) and its plan opens beside it. */
+  plan?: { title: string; text: string }
 }
 
 const threads: SeedThread[] = [
@@ -170,6 +190,17 @@ const threads: SeedThread[] = [
   {
     id: 'thread-nightly', botId: 'scout', title: 'Nightly test run', status: 'failed', at: 300, ran: 7, origin: 'bot', routine: 'nightly', result: '1 test failed: sync › uploads a run recorded offline',
     said: [{ kind: 'agent', text: '212 of 213 tests pass. `sync › uploads a run recorded offline` timed out.' }],
+  },
+  {
+    id: 'thread-plan-sync', botId: 'scout', title: 'Offline sync', status: 'done', at: 18, ran: 4, origin: 'user',
+    said: [
+      { kind: 'user', text: 'Plan how runs recorded offline should sync once the phone is back online.' },
+      { kind: 'agent', text: 'I read `sync/queue.js` and the upload tests and saved a first plan beside this thread. One question: should a run edited on two devices keep the newer edit, or ask?' },
+    ],
+    plan: {
+      title: 'Offline sync',
+      text: '# Offline sync\n\n## Goal\nRuns recorded offline upload once the phone is back online, in order, without duplicates.\n\n## Steps\n1. Keep unsent runs in `sync/queue.js` with a stable id.\n2. Retry with backoff when the network returns.\n3. Skip a run the server already has (match on id).\n\n## Tests\n- `sync › uploads a run recorded offline` passes reliably.\n- A run queued twice uploads once.\n\n## Out of scope\nConflicts between devices (waiting on your answer).',
+    },
   },
   {
     id: 'thread-readme', botId: 'relay', title: 'Update the README for weekly totals', status: 'done', at: 120, ran: 3, origin: 'user',
@@ -250,4 +281,27 @@ export function usage(now: number): Usage {
       { id: 'codex', name: 'Codex', shown: true },
     ],
   }
+}
+
+/** Where each agent comes from on the demo Mac (`agentInstall`): Claude Code through its ACP build, Codex's own CLI. */
+export function agentInstall(backend: string) {
+  switch (backend) {
+    case 'claude':
+      return { cli: { path: '/opt/homebrew/bin/claude', version: '2.1.4', addedBy: 'computer' }, build: { id: 'claude-acp', version: '0.18.0', launch: 'download', downloaded: true }, runs: 'build' }
+    case 'codex':
+      return { cli: { path: '/opt/homebrew/bin/codex', version: '0.98.0', addedBy: 'computer' }, build: null, runs: 'cli' }
+    default:
+      return { cli: null, build: null, runs: null }
+  }
+}
+
+/** Codync Screen set up, every permission granted: Settings → Computer access shows it ready. */
+export const screenStatus = {
+  permissionApp: 'Codync Screen', enabled: true, connected: true, platform: 'macos', capture: true, input: true, userControl: true, agentBot: null, computerUse: true, viewers: 0,
+  displays: [{ id: 1, name: 'Built-in Retina Display', width: 3024, height: 1964, main: true }],
+}
+
+/** The paired devices (`devices`): the user's iPhone, paired with the QR code, on the MacBook Pro only. */
+export function devices(computer: DemoComputer, now: number) {
+  return computer === macBook ? [{ key: 'demo-iphone', name: 'iPhone', platform: 'ios', source: 'local', createdAt: now - 20 * 86_400_000, lastSeenAt: now - 5 * 60_000, connected: true }] : []
 }

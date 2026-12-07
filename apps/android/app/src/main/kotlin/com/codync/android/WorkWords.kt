@@ -1,7 +1,11 @@
 package com.codync.android
 
 import com.codync.android.core.Bot
+import com.codync.android.core.GroupTask
 import com.codync.android.core.SourceKind
+import com.codync.android.core.GroupChat
+import com.codync.android.core.ThreadAwaiting
+import com.codync.android.core.ThreadPhase
 import com.codync.android.core.WorkTask
 import com.codync.android.core.WorkStatus
 import com.codync.android.core.WaitKind
@@ -41,7 +45,7 @@ internal fun capsuleLabel(work: List<WorkTask>, tr: (String) -> String): Capsule
         live.any { it.status == WorkStatus.NeedsYou } ->
             CapsuleLabel(WorkStatus.NeedsYou, listOf(tr("Needs you"), workCounts(work, tr)).filter(String::isNotEmpty).joinToString(" · "), null, stops)
         stops != null && waiting == 0 ->
-            CapsuleLabel(WorkStatus.Working, if (stops.activity.isEmpty()) stops.title else tr(stops.activity), stops.startedAt, stops)
+            CapsuleLabel(WorkStatus.Working, (phaseWords(stops) ?: stops.activity.ifEmpty { null })?.let(tr) ?: stops.title, stops.startedAt, stops)
         else -> CapsuleLabel(if (live.isEmpty()) WorkStatus.Waiting else WorkStatus.Working, workCounts(work, tr), null, stops)
     }
 }
@@ -68,11 +72,11 @@ internal data class BotLine(val kind: BotLineKind, val text: String)
  * usual (its last message).
  */
 internal fun botLine(bot: Bot, tr: (String) -> String): BotLine? {
-    val needsInput = bot.status == "needsInput"
+    val needsYou = bot.status == "needsYou"
     val working = bot.work.count { it.status == WorkStatus.Working }
     val waiting = bot.work.count { it.status == WorkStatus.Waiting }
     return when {
-        needsInput -> BotLine(BotLineKind.NeedsYou, tr(bot.activity.ifEmpty { "Needs approval" }))
+        needsYou -> BotLine(BotLineKind.NeedsYou, tr(bot.activity.ifEmpty { "Needs approval" }))
         bot.work.any { it.status == WorkStatus.NeedsYou } -> BotLine(BotLineKind.NeedsYou, tr(WorkStatus.NeedsYou.title))
         bot.status == "working" -> BotLine(BotLineKind.Working, tr(bot.activity.ifEmpty { "Working…" }))
         working > 0 -> BotLine(BotLineKind.Working, workCounts(bot.work, tr))
@@ -80,17 +84,6 @@ internal fun botLine(bot: Bot, tr: (String) -> String): BotLine? {
         else -> null
     }
 }
-
-/** Where a bot stands when the roster is sorted by status (desktop `rosterRank`): needs you, working, waiting work, the rest. */
-internal fun statusRank(bot: Bot): Int = when {
-    bot.status == "needsInput" || bot.work.any { it.status == WorkStatus.NeedsYou } -> 0
-    bot.status == "working" -> 1
-    bot.work.any { it.status == WorkStatus.Working || it.status == WorkStatus.Waiting } -> 2
-    else -> 3
-}
-
-/** [roster] sorted by [statusRank], keeping its order within each rank. */
-internal fun sortedByStatus(roster: List<Bot>): List<Bot> = roster.sortedBy(::statusRank)
 
 /**
  * A bot's line outside the chat (the ongoing notification), in the roster row's order: `Needs you` when a task waits
@@ -107,8 +100,17 @@ internal fun outsideLine(bot: Bot, tr: (String) -> String): String = when {
 internal fun startedByLine(task: WorkTask, tr: (String) -> String): String? =
     task.startedBy?.label?.takeIf { it.isNotEmpty() }?.let { tr("Started by {name} (MCP)").replace("{name}", it) }
 
-/** Why a waiting task waits. */
-internal fun waitText(task: WorkTask, tr: (String) -> String): String {
+/** The group chat its bot started it from, under the thread's title; null for any other. */
+internal fun groupLine(task: WorkTask, tr: (String) -> String): String? =
+    task.group?.name?.takeIf { it.isNotEmpty() }?.let { fill(tr("From group {name}"), "name" to it) }
+
+/** A member's line about its task in a group, as its bubble shows it: how the task stands (the template translated first,
+ *  then the title, which is content), and what it reported under it. */
+internal fun groupTaskLines(link: GroupTask, tr: (String) -> String): Pair<String, String?> =
+    fill(tr(link.status.template), "title" to link.title) to link.summary
+
+/** Why a waiting task waits; [clock] writes when one waiting for a limit to reset goes on. */
+internal fun waitText(task: WorkTask, tr: (String) -> String, clock: (Long) -> String = RelativeTime::clock): String {
     if (task.cutIn) return tr("Was cut in on; starts again")
     val wait = task.wait ?: return tr(WorkStatus.Waiting.title)
     return when (wait.kind) {
@@ -117,6 +119,7 @@ internal fun waitText(task: WorkTask, tr: (String) -> String): String {
         WaitKind.After -> tr("Follows what it works on")
         WaitKind.Usage -> wait.agent?.takeIf { it.isNotEmpty() }?.let { tr("Waiting: {agent} usage near limit").replace("{agent}", it) }
             ?: tr("Waiting: usage near limit")
+        WaitKind.LimitReset -> wait.at?.let { fill(tr("Waiting: resends at {time}"), "time" to clock(it)) } ?: tr("Waiting for a usage limit to reset")
     }
 }
 
@@ -130,10 +133,32 @@ internal fun readOnlyLine(task: WorkTask): String? = when (task.source?.kind) {
     null -> null
 }
 
+/**
+ * What a working task's thread does between turns, as its host's `phase` says: a phrase to look up. Null during a turn
+ * (its activity says more), and from an older host.
+ */
+internal fun phaseWords(task: WorkTask): String? = when (task.phase) {
+    ThreadPhase.Background -> "In the background"
+    ThreadPhase.Awaiting -> when (task.awaiting) {
+        ThreadAwaiting.User -> "Needs you"
+        ThreadAwaiting.Chat -> "Waiting for the chat's answer"
+        ThreadAwaiting.Resend -> "Waiting to resend"
+        null -> null
+    }
+    ThreadPhase.Settling -> "Writing its report"
+    ThreadPhase.Turn, null -> null
+}
+
 /** A task's second line: why it waits, what its thread does, or how it ended (a failed or stopped one says why). */
 internal fun taskLine(task: WorkTask, tr: (String) -> String): String = when (task.status) {
     WorkStatus.Waiting -> waitText(task, tr)
-    WorkStatus.Working -> tr(task.activity.ifEmpty { task.status.title })
+    WorkStatus.Working -> tr(phaseWords(task) ?: task.activity.ifEmpty { task.status.title })
     WorkStatus.Failed, WorkStatus.Stopped -> task.result.ifEmpty { tr(task.status.title) }
     WorkStatus.NeedsYou, WorkStatus.Done -> tr(task.status.title)
+}
+
+/** A group chat's line beside its group (desktop `groupChatLine`): it needs the user, else what it does. */
+internal fun groupChatLine(reply: GroupChat, tr: (String) -> String): String = when {
+    reply.status == WorkStatus.NeedsYou -> tr("Needs you")
+    else -> tr(reply.activity.ifEmpty { "Replying in the group" })
 }

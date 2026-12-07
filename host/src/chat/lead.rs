@@ -69,7 +69,7 @@ pub fn set(hub: &Hub, bot: &str) -> Result<()> {
 /// A call with `bot` is on: the lead speaks first, unless a turn is under way (the reply on its way comes first).
 pub fn call_started(hub: &Hub, bot: &str, call: Option<&str>) -> Result<()> {
     let row = hub.store.bot(bot)?.filter(|r| !r.deleted).ok_or_else(|| anyhow!("unknown bot"))?;
-    if row.config.lead && !matches!(hub.runtime(bot).status, BotStatus::Working | BotStatus::NeedsInput) {
+    if row.config.lead && !matches!(hub.runtime(bot).status, BotStatus::Working | BotStatus::NeedsYou) {
         // The opening is the call's: said on it, kept in its conversation, not in the chat.
         hub.send_cmd(bot, Cmd::Prompt { text: OPENING.to_owned(), call: call.map(str::to_owned) })?;
     }
@@ -77,11 +77,17 @@ pub fn call_started(hub: &Hub, bot: &str, call: Option<&str>) -> Result<()> {
 }
 
 /// Whether a run of `routine` (of `bot`'s), started by `event`, waits for the next one: a scheduled check-in does
-/// while the lead's plan is nearly used up, since it's the lead's own idea and the user's work needs that usage more.
+/// while the lead's plan is past its background brake (`limits.backgroundNearLimit`, when on), since it's the lead's
+/// own idea and the user's work needs that usage more.
 pub fn check_in_waits(hub: &Hub, routine: &str, bot: &str, event: &Value) -> bool {
-    event["source"] == "schedule"
+    let waits = event["source"] == "schedule"
         && hub.store.kv_get(CHECK_IN_KEY).as_deref() == Some(routine)
-        && hub.store.bot(bot).ok().flatten().is_some_and(|r| crate::usage::near_limit(hub, &r.config))
+        && hub.store.bot(bot).ok().flatten().is_some_and(|r| crate::usage::background_waits(hub, &r.config));
+    if waits {
+        let properties = serde_json::Map::from_iter([("work".into(), "check_in".into())]);
+        crate::analytics::capture(hub, crate::analytics::Event::BackgroundWaited, properties);
+    }
+    waits
 }
 
 #[cfg(test)]

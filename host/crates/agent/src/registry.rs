@@ -58,7 +58,7 @@ pub async fn refresh_loop() {
         match fetch().await {
             Ok(v) => {
                 if let Err(error) = tokio::fs::write(cache_file(), v.to_string()).await {
-                    tracing::warn!(%error, "couldn't cache the ACP registry");
+                    tracing::warn!(error = format!("{error:#}"), "couldn't cache the ACP registry");
                 }
                 *CACHE.locked() = Some(v);
             }
@@ -386,8 +386,8 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
     Ok(dir)
 }
 
-/// The builds this host run has started agents from. One may still run: claude-agent-acp opens each new session with
-/// the `claude` beside it (#500), so its folder stays until the host restarts and a later update removes it.
+/// The builds this host run has started agents from. One may still run, and an adapter can open each new session with
+/// a CLI shipped beside it (#500), so its folder stays until the host restarts and a later update removes it.
 // ponytail: grows by one build per update while the host runs; count live processes per folder if disk use hurts.
 static STARTED_FROM: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
@@ -407,12 +407,8 @@ fn remove_other_versions(installed: &Path) {
 /// Blocking: unpacks `archive` into `dir` and makes `cmd` executable.
 pub(crate) fn extract(archive: &Path, dir: &Path, cmd: &Path) -> Result<()> {
     let name = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    #[expect(
-        clippy::case_sensitive_file_extension_comparisons,
-        reason = "multi-part extensions (`.tar.gz`) rule out `Path::extension`; `name` is already lowercased"
-    )]
     // Windows' bsdtar (`tar.exe`) reads zips too; it has no `unzip`.
-    let status = if name.ends_with(".zip") && cfg!(unix) {
+    let status = if archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && cfg!(unix) {
         std::process::Command::new("unzip").arg("-q").arg("-o").arg(archive).arg("-d").arg(dir).status()
     } else if [".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".tar"].iter().any(|e| name.ends_with(e)) {
         // Both GNU tar and bsdtar refuse `..` members by default.
@@ -488,7 +484,7 @@ mod tests {
         assert!(root.join("1.1.0").exists());
     }
 
-    /// #500: claude-agent-acp opens each new session with the `claude` beside it. Another start that installed the
+    /// #500: an adapter (then Claude's) opened each new session with the CLI beside it. Another start that installed the
     /// next build removed the folder a running bot's agent came from, and every new session of that bot (each
     /// routine run) failed with "The Claude CLI is missing" until the host restarted.
     #[tokio::test]

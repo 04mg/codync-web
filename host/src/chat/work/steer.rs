@@ -81,8 +81,7 @@ fn release(hub: &Hub, task: &mut Task, front: i64) -> Option<String> {
     let thread = task.thread.clone();
     if let Some(thread) = &thread {
         super::thread::carry(&hub.store, task, thread);
-        super::ask::forget(hub, thread);
-        super::ask_chat::forget(hub, thread);
+        super::task_over(hub, thread);
     }
     task.set_aside(front);
     thread
@@ -255,10 +254,12 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
         Standing::Wait(Wait::Usage) => {
             return Some(format!(
                 "It would start now, but the agent is near its usage limit: {}",
-                dispatch::usage_guard_note()
+                dispatch::usage_guard_note(&cfg)
             ));
         }
         Standing::Wait(Wait::After) => FOLLOWS,
+        // Dispatch never stands a task on a limit's reset: only its thread's turn waits for one (`tasks::shown`).
+        Standing::Wait(Wait::LimitReset { .. }) => LIMIT_RESET,
         // A thread that gave way, or was told to stop, still ends its turn.
         Standing::Wait(Wait::Next | Wait::Behind { .. })
             if dispatch::capacity(hub, &cfg, &tasks, None).running > tasks::working(&tasks) =>
@@ -272,6 +273,8 @@ pub(super) fn still_waits(hub: &Hub, bot: &str, id: &str) -> Option<String> {
     Some(note.into())
 }
 
+const LIMIT_RESET: &str = "Every agent its thread runs on is out of usage: it goes out again by itself when the first \
+                           limit resets.";
 const AFTER_TURN: &str = "It is first in line and starts as soon as this turn of yours ends: work never starts during \
                           your own turn.";
 const FOLLOWS: &str = "It still follows the unfinished work named in its after, since no seat is free beside it and \
@@ -334,6 +337,12 @@ pub fn stop(hub: &Arc<Hub>, bot: &str, id: Option<&str>) -> Result<()> {
             .collect::<Vec<_>>())
     })?;
     for task in stopped {
+        // A turn its thread waited to send again once a limit resets stays unsent.
+        if let Some(thread) = &task.thread
+            && let Err(error) = crate::agent::fallback::resend::let_go(hub, thread)
+        {
+            tracing::warn!(thread, error = format!("{error:#}"), "couldn't let go of a waiting resend");
+        }
         // A routine's run is cancelled; the bot that asked hears its request was stopped.
         ended(hub, bot, &task);
     }
@@ -355,10 +364,16 @@ pub fn drop_task(hub: &Arc<Hub>, bot: &str, id: &str) -> Result<()> {
     })?;
     if dropped.status == Status::Waiting {
         sources::deliver(hub, bot, &dropped);
+        // The group it came from last heard that it started, and no report will tell it more.
+        if let Some(group) = dropped.chat.group() {
+            let line = crate::chat::group::work::Line::Stopped;
+            crate::chat::group::work::ended(hub, bot, group, &dropped.id, &dropped.title, line, None);
+        }
     }
     // A worktree it had from before it gave way goes with it, if nothing was done there; so does a thread's own folder.
-    super::worktree::leave(std::slice::from_ref(&dropped));
+    super::worktree::leave(Some(hub), std::slice::from_ref(&dropped));
     super::plain::forget_folders(std::slice::from_ref(&dropped));
+    super::plan::forget(std::slice::from_ref(&dropped));
     settle(hub, bot, None);
     Ok(())
 }
@@ -389,6 +404,10 @@ pub fn retry(hub: &Arc<Hub>, bot: &str, id: &str) -> Result<()> {
         task.restarted = false;
         Ok(())
     })?;
+    // The group it came from heard how it ended: now that it starts again.
+    if let Some(group) = task.chat.group() {
+        crate::chat::group::work::started(hub, bot, group, &task.id, &task.title);
+    }
     settle(hub, bot, None);
     Ok(())
 }
@@ -406,7 +425,7 @@ mod tests {
         .expect("a task")
     }
 
-    /// A bot on Claude Code at 91% of its five-hour window, with `box_` in its box.
+    /// A bot on Claude Code at 91% of its five-hour window that slows down there, with `box_` in its box.
     fn near_the_limit(max_threads: u8, box_: &[Task]) -> (Arc<Hub>, BotConfig) {
         let hub = crate::chat::calls::context::tests::hub();
         let resets = now_ms() / 1000 + 3600;
@@ -415,6 +434,7 @@ mod tests {
         let cfg = BotConfig {
             backend: "claude".into(),
             max_threads: Some(max_threads),
+            slow_near_limit: true,
             ..crate::chat::calls::context::tests::bot("b1", "Mika", "/tmp")
         };
         hub.store.save_bot(&cfg).expect("saved");

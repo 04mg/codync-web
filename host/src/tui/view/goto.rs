@@ -7,10 +7,11 @@ use ratatui::style::{Modifier, Style};
 use super::super::app::{ACTIONS, Action, App, Click, FILTERS, GotoItem, Mark, palette_label};
 use super::super::l10n::tr;
 use super::super::md::truncate;
+use super::avatar::avatar;
 use super::buffer::{centered, frame_box, hline, put, put_line, restyle, rput};
 use super::overlay::field_line;
 use super::roster::preview;
-use super::style::{avatar, glyph, theme};
+use super::style::{glyph, theme};
 
 pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super::app::Goto, items: &[GotoItem]) {
     let t = theme();
@@ -84,6 +85,7 @@ pub(super) fn goto(buf: &mut Buffer, area: Rect, app: &mut App, g: &super::super
                     let hint = match a {
                         Action::Analytics => on_off(app.analytics),
                         Action::AutoOrder => on_off(app.auto_order),
+                        Action::AutoResend => on_off(app.auto_resend),
                         // The computer's choice now.
                         Action::ThreadKeep(days) if app.thread_keep_days == Some(*days) => "✓",
                         Action::ComputerName => app.host.as_str(),

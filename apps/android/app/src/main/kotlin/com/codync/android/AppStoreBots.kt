@@ -92,21 +92,59 @@ fun AppStore.saveGroup(draft: GroupDraft, onSaved: () -> Unit) = action("editor"
     onSaved()
 }
 
-/** `/fast`: a bot's own Fast mode, or a group's members' together (each member's own setting, so it holds in their chats too). */
-fun AppStore.toggleFastMode(bot: Bot) {
-    if (bot.kind != "group") return setFastMode(bot, !bot.fastMode)
-    val group = GroupFastMode(bot.memberBots(state.value.bots))
-    for (member in group.members) setFastMode(member, group.state == FastModeState.Off)
-}
-private fun AppStore.setFastMode(bot: Bot, on: Boolean) {
-    command("updateBot", buildJsonObject { put("id", bot.id); put("fastMode", on) }, "roster:" + bot.id)
+/** Whether the bot's chat uses its default project's agent settings (`setProjectSettings`); [fromOffer]: answered on the chat's
+ *  offer, which the host then marks answered. */
+fun AppStore.setProjectSettings(bot: Bot, on: Boolean, fromOffer: Boolean = false) = command("setProjectSettings",
+    buildJsonObject { put("botId", bot.id); put("on", on); if (fromOffer) put("via", "offer") }, projectSettingsKey(bot))
+
+/** The busy key of [setProjectSettings] for [bot]. */
+internal fun projectSettingsKey(bot: Bot) = "projectSettings:" + bot.id
+
+/** The head of the chain again while the bot's chat, or with [taskId] that task's thread, runs on a fallback: now if idle,
+ *  else from its next turn. The host posts the chat line. */
+fun AppStore.switchBack(botId: String, taskId: String? = null) =
+    command("switchBack", body("botId" to botId, "taskId" to taskId), switchBackKey(botId, taskId))
+
+/** Busy while the bot's chat, or its task [taskId]'s thread, is switched back. */
+internal fun switchBackKey(botId: String, taskId: String? = null) = "switchBack:" + botId + (taskId?.let { "/$it" } ?: "")
+
+/**
+ * The agent, login and model picked in the bot's chat's message box (`setChatModel`): it becomes the bot's own, the one
+ * it ran on moves to the front of its fallbacks, and the bot moves to it now if idle. [done] gets null, or why it didn't take.
+ */
+internal fun AppStore.setChatModel(bot: Bot, pick: ThreadPick, done: (String?) -> Unit) = action(chatModelKey(bot.id)) {
+    try {
+        receiveReply(callHost("setChatModel", buildJsonObject {
+            put("botId", bot.id); put("backend", pick.login.backend); put("loginProfile", pick.login.loginProfile?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("model", pick.model.body())
+        }))
+        done(null)
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (error: Exception) { done(error.message ?: "Couldn't save the changes.") }
 }
 
-/** The bot's own agent again while it runs on a fallback: now if idle, else from its next turn. The host posts the chat line. */
-fun AppStore.switchBack(bot: Bot) = command("switchBack", body("botId" to bot.id), "switchBack:" + bot.id)
+/** Busy while a pick in the bot's chat's message box is being saved. */
+internal fun chatModelKey(botId: String) = "chatModel:$botId"
 
-/** The bot's agent starts over with a fresh context; the chat stays. */
-fun AppStore.newSession(bot: Bot) = command("newSession", body("botId" to bot.id), "newSession:" + bot.id)
+/** Keeps a turn waiting for a usage limit to reset (a notice's `resend`) from going out again: the bot's chat's, or with
+ *  [taskId] that task's thread's. */
+fun AppStore.cancelResend(botId: String, taskId: String? = null) =
+    command("cancelResend", body("botId" to botId, "taskId" to taskId), cancelResendKey(botId, taskId))
+
+/** Busy while a waiting turn of the bot's chat, or of its task [taskId]'s thread, is being cancelled. */
+internal fun cancelResendKey(botId: String, taskId: String? = null) = "cancelResend:" + botId + (taskId?.let { "/$it" } ?: "")
+
+/** Where the user started a bot's new session (`newSession`'s `via`, iOS `NewSessionVia`). */
+enum class NewSessionVia(val wire: String) {
+    /** New session in the bot's menu, after its confirm. */
+    Menu("menu"),
+    /** `/new` sent alone in the bot's chat. */
+    Command("command"),
+}
+
+/** The bot's agent starts over with a fresh context; the chat stays, with a *New session* divider. */
+fun AppStore.newSession(bot: Bot, via: NewSessionVia = NewSessionVia.Menu) =
+    command("newSession", body("botId" to bot.id, "via" to via.wire), "newSession:" + bot.id)
 
 fun AppStore.deleteBot(bot: Bot, onDeleted: () -> Unit) = action("delete:" + bot.id) {
     val active = ready()
@@ -127,13 +165,8 @@ suspend fun AppStore.devServerLogs(botId: String, id: String): String =
 /** A host call for the screens that keep their own state (memory): waits for the connection first. */
 internal suspend fun AppStore.hostCall(method: String, body: JsonObject, timeoutMillis: Long = 240_000): JsonElement = callHost(method, body, timeoutMillis)
 
-/** Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0. The call in the names either host takes ([hostCallFor]). */
-internal suspend fun AppStore.callHost(method: String, body: JsonObject, timeoutMillis: Long = 20_000): JsonElement {
-    val active = ready()
-    // Read once the link is ready: a reconnect waited out above may have reached an updated host.
-    val (named, sent) = hostCallFor(state.value.hello?.text("version"), method, body)
-    return active.call(named, sent, timeoutMillis)
-}
+internal suspend fun AppStore.callHost(method: String, body: JsonObject, timeoutMillis: Long = 20_000): JsonElement =
+    ready().call(method, body, timeoutMillis)
 internal suspend fun AppStore.hostFiles(): HostFiles = HostFiles(ready())
 
 fun AppStore.loadRoutines(botId: String) = action("routines:$botId") { receiveRoutines(botId) }
@@ -250,9 +283,11 @@ suspend fun AppStore.routineWebhook(botId: String, id: String, rotate: Boolean =
     return WireJson.decodeFromJsonElement(response)
 }
 
-/** Saves a dragged roster order (the host syncs it to every device). */
-internal fun AppStore.reorder(ids: List<String>) =
+/** Saves a dragged roster order (the host syncs it to every device); an order the host already has sends nothing. */
+internal fun AppStore.reorder(ids: List<String>) {
+    if (ids == roster(state.value.bots).map(Bot::id)) return
     command("reorderBots", buildJsonObject { putJsonArray("ids") { ids.forEach { add(JsonPrimitive(it)) } } }, "reorder")
+}
 
 /** Whether a bot with a new message moves to the top of this computer's roster (iOS `autoOrder`); missing from older hosts. */
 internal fun autoOrder(hello: JsonObject?): Boolean? = hello?.get("autoOrder")?.jsonPrimitive?.booleanOrNull
@@ -279,6 +314,56 @@ internal fun AppStore.setAutoOrder(on: Boolean) {
 /** The automatic order switch as the computer has it: switched here, or its `autoOrder` event (switched from another device). */
 internal fun AppStore.showAutoOrder(on: Boolean) =
     mutableState.update { state -> state.hello?.let { state.copy(hello = JsonObject(it + ("autoOrder" to JsonPrimitive(on)))) } ?: state }
+
+/** *Show bot threads' status* as this computer keeps it for the account (iOS `hello.botThreadStatus`); missing from older hosts. */
+internal fun botThreadStatus(hello: JsonObject?): Boolean? = hello?.get("botThreadStatus")?.jsonPrimitive?.booleanOrNull
+
+/** Whether this computer's bot-started threads show their status marks (iOS `showsBotThreadStatus`): its switch, always on an
+ *  older host, which has none and hides nothing; before its hello, as the mirror last kept it ([cached]), else hidden. */
+internal fun showsBotThreadStatus(hello: JsonObject?, cached: Boolean? = null): Boolean = knownBotThreadStatus(hello, cached) ?: false
+
+/** *Show bot threads' status* as far as known: [showsBotThreadStatus]'s answer, null while neither the hello nor the mirror's copy says. */
+private fun knownBotThreadStatus(hello: JsonObject?, cached: Boolean?): Boolean? = hello?.let { botThreadStatus(it) ?: true } ?: cached
+
+/** [showsBotThreadStatus] for this computer: its hello's, or the mirror's copy until one comes, so the Threads list opens in its last order. */
+internal val AppState.showsBotThreadStatus: Boolean get() = knownBotThreadStatus ?: false
+
+/** This computer's switch as far as known, which the mirror keeps (iOS `knownBotThreadStatus`): null while unknown. */
+internal val AppState.knownBotThreadStatus: Boolean? get() = knownBotThreadStatus(hello, cachedBotThreadStatus)
+
+/** Turns *Show bot threads' status* on or off for every device of the account, shown at once and put back if the computer refuses. */
+internal fun AppStore.setBotThreadStatus(on: Boolean) {
+    val was = botThreadStatus(state.value.hello) ?: return
+    if (was == on) return
+    showBotThreadStatus(on)
+    command("setBotThreadStatus", buildJsonObject { put("enabled", on) }, "botThreadStatus", onFailure = { showBotThreadStatus(was) })
+}
+
+/** The switch as the computer has it: switched here, or its `botThreadStatus` event (switched from another device). */
+internal fun AppStore.showBotThreadStatus(on: Boolean) = mutableState.update { it.withBotThreadStatus(on) }
+
+/** This state with the computer's *Show bot threads' status* at [on]; unchanged before its `hello`. */
+internal fun AppState.withBotThreadStatus(on: Boolean): AppState =
+    hello?.let { copy(hello = JsonObject(it + ("botThreadStatus" to JsonPrimitive(on)))) } ?: this
+
+/** *Resend when the limit resets* as this computer keeps it (iOS `hello.autoResend`): a turn every agent rests for goes out
+ *  again once the first resets. Missing from older hosts. */
+internal fun autoResend(hello: JsonObject?): Boolean? = hello?.get("autoResend")?.jsonPrimitive?.booleanOrNull
+
+/** Turns *Resend when the limit resets* on or off for the computer, shown at once and put back if the computer refuses. */
+internal fun AppStore.setAutoResend(on: Boolean) {
+    val was = autoResend(state.value.hello) ?: return
+    if (was == on) return
+    showAutoResend(on)
+    command("setAutoResend", buildJsonObject { put("enabled", on) }, "autoResend", onFailure = { showAutoResend(was) })
+}
+
+/** The switch as the computer has it: switched here, or its `autoResend` event (switched from another device). */
+internal fun AppStore.showAutoResend(on: Boolean) = mutableState.update { it.withAutoResend(on) }
+
+/** This state with the computer's *Resend when the limit resets* at [on]; unchanged before its `hello`. */
+internal fun AppState.withAutoResend(on: Boolean): AppState =
+    hello?.let { copy(hello = JsonObject(it + ("autoResend" to JsonPrimitive(on)))) } ?: this
 
 /** How many days after a thread last finished the computer deletes it, 0 for never (iOS `threadKeepDays`); missing from older hosts. */
 internal fun threadKeepDays(hello: JsonObject?): Int? = hello?.get("threadKeepDays")?.jsonPrimitive?.intOrNull

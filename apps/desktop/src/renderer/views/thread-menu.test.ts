@@ -15,7 +15,7 @@ function menu(b: Bot, t: WorkTask, canStart = true) {
   const log = (name: string) => () => did.push(name)
   const act: ThreadMenuActions = {
     open: log('open'), openChat: log('chat'), startAnother: log('new'), stop: log('stop'), cutIn: log('cutIn'),
-    startAnyway: log('startAnyway'), openSettings: log('settings'),
+    switchBack: log('switchBack'), startAnyway: log('startAnyway'), openSettings: log('settings'),
     first: log('first'), retry: log('retry'), drop: log('drop'), copy: (text) => did.push(`copy ${text}`),
     openLink: (url) => did.push(`link ${url}`),
   }
@@ -34,6 +34,11 @@ test('a working thread opens, goes to its chat, starts another, stops and copies
 test('one that needs the user is answered in the chat', () => {
   const asking = task('a', 'needsYou', { thread: 'th' })
   assert.deepEqual(menu(bot([asking]), asking).titles.slice(0, 2), ['Open thread', 'Answer in chat'])
+})
+
+test('one that needs the user only until a usage limit resets has no card in the chat: it just opens the chat', () => {
+  const resting = task('r', 'needsYou', { thread: 'th', wait: { kind: 'limitReset', ahead: 0 } })
+  assert.deepEqual(menu(bot([resting]), resting).titles.slice(0, 2), ['Open thread', 'Open chat'])
 })
 
 test('a waiting one goes first, or cuts in when it is first and every place is taken, and can be dropped', () => {
@@ -86,4 +91,14 @@ test("the user's threads are renamed after Open thread where the computer can, a
   assert.ok(!menu(bot([done]), done).titles.includes('Rename'), 'an older host: none')
   const run = task('r', 'done', { thread: 'th', source: { kind: 'routine', id: 'nightly' } })
   assert.ok(!withRename(run).map((i) => i.title).includes('Rename'))
+})
+
+test('a thread on a fallback switches back to the head of its chain', () => {
+  const fallback = { step: 1, agent: 'codex', loginProfile: null, model: null, head: { agent: 'claude', loginProfile: null }, headRest: null, headBack: false }
+  const onStep = task('f', 'working', { thread: 'th', fallback })
+  const { titles, items, did } = menu(bot([onStep]), onStep)
+  assert.deepEqual(titles, ['Open thread', 'Open chat', 'New thread', '—', 'Switch back', 'Stop', '—', 'Copy title'])
+  items.find((i) => i.title === 'Switch back')?.action?.()
+  assert.deepEqual(did, ['switchBack'])
+  assert.ok(!menu(bot([task('o', 'working')]), task('o', 'working')).titles.includes('Switch back'), 'only on a fallback')
 })

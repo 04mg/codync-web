@@ -2,9 +2,9 @@
 //! again after the user picks another, a running turn's session at once (none: the mode the session opened in). The
 //! agent may leave it during the session (Plan, once the plan is approved; Auto, on a model without it), and that
 //! stands until the next session.
-//! Asked for Auto, an agent without it keeps its own mode and Codync asks about whatever it asks; a mode the agent
-//! lacks or refuses fails the turn instead. A fallback step without it runs in its freest mode that is no freer than
-//! the bot's (`Modes::stand_in`), with a notice; with none, or refused, the turn moves on to the bot's next agent.
+//! Asked for Auto, an agent without it keeps its own mode (one no freer than Auto) and Codync asks about whatever it
+//! asks. An agent that lacks the bot's mode runs in its freest mode that is no freer than it (`Modes::stand_in`), with
+//! a notice; with none, or refused, the turn doesn't start (on a fallback step, it moves on to the bot's next agent).
 //! A turn a network rule holds to a ceiling runs in a mode no freer than it (`sync_mode_under`), and the bot's own
 //! comes back before its next turn.
 
@@ -46,13 +46,70 @@ impl Actor {
         if let Some(modes) = self.conn.as_mut().and_then(|c| c.modes.get_mut(sid)) {
             modes.current = id.map(str::to_owned);
         }
+        // A plan thread's agent that leaves the mode it was held in is put back.
+        if self.cfg.plan && self.plan_mode.as_deref().is_some_and(|held| Some(held) != id) && !self.plan_mode_left {
+            self.plan_mode_left = true;
+            let properties = json!({"agent": self.cfg.backend});
+            crate::analytics::capture(
+                &self.hub,
+                crate::analytics::Event::PlanModeRestored,
+                properties.as_object().cloned().unwrap_or_default(),
+            );
+        }
     }
 
-    /// Switches a live session to the bot's mode before its turn, once per session. A mode the agent lacks or
-    /// refuses fails the turn: the bot never works in a mode the user didn't pick, nor more freely than one they did.
-    /// A fallback step lacking it runs in its stand-in, with a notice; without one, or refused, it's a `ModeMissing`
-    /// failure, so the turn moves on to the next agent.
+    /// Puts a plan thread's running turn back in the mode it is held in, if its agent left it.
+    pub(super) async fn hold_plan_mode(&mut self) {
+        if !std::mem::take(&mut self.plan_mode_left) {
+            return;
+        }
+        let Some(sid) = self.turn_session.clone() else { return };
+        if let Err(error) = self.sync_plan_mode(&sid).await {
+            tracing::warn!(bot = %self.cfg.id, error = format!("{error:#}"), "couldn't hold a plan thread's mode");
+        }
+    }
+
+    /// A plan thread's session runs in its agent's read-only mode, else its asking mode, before every turn
+    /// (`chat::work::plan`): never the bot's. An agent that can't be held where the thread works (in the user's own
+    /// folder: a fallback, or one switched to) doesn't take the turn; on a fallback step, the next one may.
+    async fn sync_plan_mode(&mut self, sid: &str) -> Result<()> {
+        let name = crate::agent::fallback::name(&self.cfg.backend);
+        if !crate::chat::work::plan::holdable(&self.cfg) {
+            let message =
+                format!("{name} can't be held read only in this folder, so this plan thread's turn didn't start.");
+            return Err(acp::Failure::error(acp::FailureKind::ModeMissing, message));
+        }
+        let Some(conn) = self.conn.as_ref() else { return Ok(()) };
+        let listed = conn.modes.get(sid);
+        let mode = listed
+            .and_then(|m| m.under(None, Ceiling::ReadOnly))
+            .or_else(|| listed.and_then(|m| m.under(None, Ceiling::Ask)))
+            .cloned();
+        let Some(mode) = mode else {
+            // An agent with no mode careful enough works only on a copy (`codync_agent::readonly`); in place, the
+            // agent crate's table says it asks before everything in the mode it opens in.
+            self.plan_mode = None;
+            return Ok(());
+        };
+        self.plan_mode = Some(mode.id.clone());
+        let current = listed.and_then(|m| m.current.as_deref());
+        if current != Some(mode.id.as_str()) {
+            let config = listed.and_then(|m| m.config_id.clone());
+            self.set_session_mode(sid, config, &mode).await.map_err(|e| {
+                e.context(format!("Couldn't switch {name} to {}, so this plan thread's turn didn't start", mode.name))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Switches a live session to the bot's mode before its turn, once per session. An agent lacking it runs in its
+    /// stand-in, with a notice: the bot never works more freely than the mode the user picked. Without a stand-in, or
+    /// refused, the turn fails; on a fallback step as a `ModeMissing` failure, so the turn moves on to the next agent.
     pub(super) async fn sync_mode(&mut self, sid: &str) -> Result<()> {
+        if self.cfg.plan {
+            self.plan_mode_left = false;
+            return self.sync_plan_mode(sid).await;
+        }
         if let Some(ceiling) = ceiling(self.hub.ceilings.access(&self.cfg.id)) {
             return self.sync_mode_under(sid, ceiling).await;
         }
@@ -71,27 +128,32 @@ impl Actor {
                 return Ok(());
             }
             Switch::To(mode) => (mode.clone(), None),
-            Switch::Missing => {
-                let wanted = wanted.as_deref().unwrap_or_default();
-                let name = crate::agent::fallback::name(&self.cfg.backend);
-                let message = format!(
-                    "{name} doesn't have {wanted}, the mode this bot works in, so this turn didn't start. Pick \
-                     another under Permissions (Auto carries over to every agent that has one)."
-                );
-                if !on_fallback {
-                    bail!(message);
-                }
-                let Some(mode) = modes.and_then(|m| m.stand_in(wanted)) else {
-                    return Err(acp::Failure::error(acp::FailureKind::ModeMissing, message));
-                };
+            Switch::StandIn(mode) => {
                 let notice = format!(
-                    "{name} doesn't have {wanted}, the mode this bot works in; it runs this bot as {} instead.",
+                    "{} doesn't have {}, the mode this bot works in; it runs this bot as {} instead.",
+                    crate::agent::fallback::name(&self.cfg.backend),
+                    wanted.as_deref().unwrap_or_default(),
                     mode.name
                 );
                 (mode.clone(), Some(notice))
             }
+            Switch::Missing => {
+                let message = format!(
+                    "{} doesn't have {}, the mode this bot works in, so this turn didn't start. Pick another under \
+                     Permissions (Auto carries over to every agent that has one).",
+                    crate::agent::fallback::name(&self.cfg.backend),
+                    wanted.as_deref().unwrap_or_default()
+                );
+                if on_fallback {
+                    return Err(acp::Failure::error(acp::FailureKind::ModeMissing, message));
+                }
+                bail!(message);
+            }
         };
-        if let Err(e) = self.set_session_mode(sid, config, &mode).await {
+        let current = modes.and_then(|m| m.current.as_deref());
+        if current != Some(mode.id.as_str())
+            && let Err(e) = self.set_session_mode(sid, config, &mode).await
+        {
             let message = format!("Couldn't switch the agent to {}, the mode this bot works in", mode.name);
             // Refused on a fallback step: the next agent may have it.
             if on_fallback && crate::agent::fallback::reason::of(&e).is_none() {
@@ -129,8 +191,8 @@ impl Actor {
         }
     }
 
-    /// A turn under a ceiling runs in a mode no freer than it, whatever the bot's: the bot's Approvals only decide
-    /// what Codync does with the requests that reach it, and a freer mode sends fewer. The bot's own mode comes back
+    /// A turn under a ceiling runs in a mode no freer than it, whatever the bot's: under a ceiling nothing is
+    /// approved for it, and a freer mode sends fewer requests to the user. The bot's own mode comes back
     /// before its next turn. An agent with no such mode for Auto works under its asking mode instead (every request a
     /// card); one without a mode careful enough for Ask either (or that lists none, so how freely it works can't be
     /// told) doesn't take the turn: its current mode may approve tools by itself (Goose's `auto`).

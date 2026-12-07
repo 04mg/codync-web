@@ -143,6 +143,8 @@ data class AppState(
     val olderThreads: OlderThreads? = null,
     /** Counts the times [olderThreads] was dropped ([droppingOlderThreads]), so a page asked before is let go (iOS `olderThreadsGeneration`). */
     val olderThreadsGeneration: Int = 0,
+    /** *Show bot threads' status* as the mirror last kept it ([ThreadListCopy]): what the Threads list goes by until a hello comes. */
+    val cachedBotThreadStatus: Boolean? = null,
     val plugins: PluginListing? = null,
     val voice: VoiceCallViewState? = null,
     /** The computer's remote screen (`null`: the host predates it). */
@@ -186,6 +188,8 @@ data class AppState(
     internal val worktreeFill: Boolean get() = hello?.get("worktreeFill")?.jsonPrimitive?.booleanOrNull == true
     /** Outside apps can be given MCP access here; phones list and revoke them (`hello.mcpAccess`). */
     internal val mcpAccess: Boolean get() = hello?.get("mcpAccess")?.jsonPrimitive?.booleanOrNull == true
+    /** The host opens plan threads (`hello.planThreads`): `/plan` and the + menu's Plan. */
+    internal val planThreads: Boolean get() = hello?.get("planThreads")?.jsonPrimitive?.booleanOrNull == true
     /** A bot's threads at once may be Unlimited (`hello.unlimitedThreads`, `maxThreads` null). */
     internal val unlimitedThreads: Boolean get() = hello?.get("unlimitedThreads")?.jsonPrimitive?.booleanOrNull == true
     /** The computer's name, as its hello gives it. */
@@ -197,6 +201,10 @@ data class AppState(
     internal val switchesThreadModels: Boolean get() = hello?.get("threadModel")?.jsonPrimitive?.booleanOrNull == true
     /** `setThreadModel` also switches a thread's agent and login (`hello.threadAgent`); false before hello or on older hosts. */
     internal val switchesThreadAgents: Boolean get() = hello?.get("threadAgent")?.jsonPrimitive?.booleanOrNull == true
+    /** A pick in a bot's chat's message box goes to `setChatModel`, which makes it the bot's own (`hello.chatModel`); false on older hosts. */
+    internal val picksChatModel: Boolean get() = hello?.get("chatModel")?.jsonPrimitive?.booleanOrNull == true
+    /** A thread on its own pick can follow its bot again (`setThreadModel` with `follow`, `hello.threadFollow`); false on older hosts. */
+    internal val followsBot: Boolean get() = hello?.get("threadFollow")?.jsonPrimitive?.booleanOrNull == true
     /** Whether a thread can be renamed here (`renameWork`); false before hello or on older hosts. */
     internal val renamesThreads: Boolean get() = hello?.get("renameThreads")?.jsonPrimitive?.booleanOrNull == true
     internal val home: String get() = hello?.get("home")?.jsonPrimitive?.contentOrNull.orEmpty()

@@ -3,6 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 use serde_json::json;
+use std::time::Instant;
 
 use super::editor::move_line;
 use super::{
@@ -27,7 +28,9 @@ impl App {
             sheet.files.extend(paths);
             return;
         }
-        if let Some(ed) = self.top_editor() {
+        if let Some(Overlay::ProjectFiles(sheet)) = self.overlays.last_mut() {
+            sheet.paste(&s);
+        } else if let Some(ed) = self.top_editor() {
             ed.insert(&s);
         } else if !self.paste_find(&s)
             && let Some(key) = self.selected.clone()
@@ -53,7 +56,7 @@ impl App {
             Overlay::Group(g) => match g.field {
                 GroupField::Name => Some(&mut g.name),
                 GroupField::About => Some(&mut g.about),
-                GroupField::Bots => None,
+                GroupField::Bots | GroupField::Limit(_) => None,
             },
             Overlay::Form(f) => match f.current() {
                 Field::Name => Some(&mut f.name),
@@ -88,6 +91,9 @@ impl App {
             self.overlay_key(k);
             return;
         }
+        if k.code == KeyCode::Esc && self.find.is_none() && self.double_esc(Instant::now()) {
+            return;
+        }
         if self.find.is_some() {
             self.find_key(k);
             return;
@@ -104,7 +110,7 @@ impl App {
             self.typing = false;
             return;
         };
-        if self.slash_key(k) {
+        if self.slash_key(k) || self.capsule_key(k) {
             return;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -176,6 +182,8 @@ impl App {
                 draft.key(k);
             }
         }
+        self.keep_off_capsule();
+        self.slash_reopen();
         self.slash_typed();
     }
 
@@ -202,7 +210,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('C') => self.open_connection(),
             KeyCode::Char('F') => self.retry_or_continue(),
-            KeyCode::Char('I') if self.error.is_some() && self.bots.is_empty() => self.install_host(),
+            KeyCode::Char('I') if self.offers_install() => self.install_host(),
             KeyCode::Char('I') if self.bot().is_some_and(|b| b.lead) => self.overlays.push(Overlay::LeadAgent(0)),
             KeyCode::Char('?') => self.overlays.push(Overlay::Help(Editor::default())),
             KeyCode::Char('/') if !roster_page => self.open_find(),
@@ -219,7 +227,7 @@ impl App {
                 let i = (c as usize) - ('1' as usize);
                 // Only a card the bot waits on, or the picked one: a choice card left open by an idle bot keeps its
                 // F-keys, so 1–9 still jump to a bot.
-                let waits = self.bot().is_some_and(|b| b.status == Status::NeedsInput);
+                let waits = self.bot().is_some_and(|b| b.status == Status::NeedsYou);
                 let pending = self
                     .pending()
                     .filter(|e| !roster_page && (waits || self.pick.as_ref() == Some(&e.id)))
@@ -249,6 +257,10 @@ impl App {
                 if !roster_page && self.pending_of(Kind::Permission).is_some() =>
             {
                 self.answer_kind(c);
+            }
+            // The chat's offer to use the project's agent settings, while it's open: before pin and new bot.
+            KeyCode::Char(c @ ('p' | 'n')) if !roster_page && self.open_project_offer().is_some() => {
+                self.answer_project_offer(c == 'p');
             }
             KeyCode::Char('n') => self.new_bot(),
             KeyCode::Char('m') => self.new_group(),
@@ -334,6 +346,12 @@ impl App {
                 self.focus = Focus::Trace;
             }
             KeyCode::Char('f') => self.open_workflows(),
+            // On a fallback, the chat's own agent again (the key hint says so); else the compact roster.
+            KeyCode::Char('b') if !roster_page && self.bot().is_some_and(super::Bot::on_fallback) => {
+                if let Some(id) = self.selected.clone() {
+                    self.switch_back(&id, None);
+                }
+            }
             KeyCode::Char('b') => self.compact = !self.compact,
             KeyCode::Char('U') => self.overlays.push(Overlay::Usage(0)),
             KeyCode::Char('M') => self.open_memory(),
@@ -351,12 +369,16 @@ impl App {
             KeyCode::Char('N') => self.open_network(),
             KeyCode::Char('s') => {
                 if let Some(b) = self.bot() {
-                    if matches!(b.status, Status::Working | Status::NeedsInput) {
+                    if matches!(b.status, Status::Working | Status::NeedsYou) {
                         let id = b.id.clone();
                         self.call("stop", json!({"botId": id}), After::Nothing);
                         self.flash("Stopping…");
                     } else {
-                        self.flash("Not working right now");
+                        // A turn waiting for a limit to reset is the one to stop.
+                        let id = b.id.clone();
+                        if !self.cancel_resend(&id) {
+                            self.flash("Not working right now");
+                        }
                     }
                 }
             }
@@ -388,7 +410,9 @@ impl App {
             }
             KeyCode::Char('e') => self.edit_bot(),
             KeyCode::Char('p') => {
-                if let Some(b) = self.bot() {
+                if !self.hidden_selected()
+                    && let Some(b) = self.bot()
+                {
                     let (id, pinned) = (b.id.clone(), !b.pinned);
                     self.call("updateBot", json!({"id": id, "pinned": pinned}), After::Nothing);
                 }
@@ -397,6 +421,7 @@ impl App {
             KeyCode::Char('W') => self.ask_rename_section(),
             KeyCode::Char('E') => self.open_all_work(),
             KeyCode::Char('z') => self.toggle_section(),
+            KeyCode::Char('H') => self.unhide(),
             KeyCode::Char('c') => self.copy_last(),
             _ => {}
         }
@@ -445,6 +470,10 @@ impl App {
                     Some(Click::DevServers) => self.open_dev_servers(),
                     Some(Click::Section(name)) => {
                         self.click_section(&name);
+                        self.focus = Focus::Roster;
+                    }
+                    Some(Click::Hidden) => {
+                        self.click_hidden();
                         self.focus = Focus::Roster;
                     }
                     None => {

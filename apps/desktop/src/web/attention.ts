@@ -3,7 +3,7 @@
 // notification says when a bot needs you, finished or failed (when the person allowed them).
 
 import type { AppModel } from '../renderer/store/app-model'
-import { refKey } from '../renderer/store/app-model'
+import { refKey } from '../renderer/lib/bot-ref'
 
 const KEY = 'codync-web-notifications'
 

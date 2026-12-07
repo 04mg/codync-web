@@ -2,10 +2,6 @@
 //! can't steer, first in line behind other work, left for the next turn when the agent says so or refuses, or taken
 //! back. A turn that ends before the agent answers: `steer_turn_end_e2e`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "test code: a panic is the failure report")]
-
-mod common;
-
 use common::host::Host;
 use common::steer::{entries, entry, gone, idle, queue_behind_a_turn, status, turn_running};
 use common::{eventually, python_missing};
@@ -198,7 +194,13 @@ async fn a_new_session_stops_the_running_turn_and_the_queued_message_opens_it() 
     assert_eq!(host.requests(&bot, "session/new").len(), 2, "the queued message runs in the new session");
     let prompt = &host.requests(&bot, "session/prompt")[1]["params"]["prompt"][0]["text"];
     assert!(prompt.as_str().unwrap().contains("second"), "{prompt}");
-    assert_eq!(status(&host, &bot, &second).await, "sent");
+    // The queued message moved below the New session divider (a new entry; the old one is taken back), and ran there.
+    assert!(gone(&host, &bot, &second).await, "the message left its place above the divider");
+    let chat = entries(&host, &bot).await;
+    let divider = chat.iter().position(|e| e["data"]["newSession"] == true).expect("a New session divider");
+    let moved = chat.iter().position(|e| e["data"]["text"] == "second").expect("the queued message is in the chat");
+    assert!(moved > divider, "the queued message sits below the divider");
+    assert_eq!(chat[moved]["data"]["status"], "sent");
     host.call("stop", json!({"botId": bot})).await;
 }
 

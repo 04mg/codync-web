@@ -1,13 +1,15 @@
-//! The theme, and how bots and states look: colors, glyphs, avatars.
+//! The theme, and how bots and states look: colors and glyphs (their faces: `avatar`).
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
 use std::sync::LazyLock;
 
-use super::super::app::{App, Bot, Mark};
+use super::super::app::{App, Mark};
 
 pub struct Theme {
     pub color: bool,
+    /// The ground and text colors the avatars mix their grey ink from (`avatar::dot_style`).
+    pub ground: u32,
+    pub ink: u32,
     pub text: Style,
     pub bold: Style,
     pub secondary: Style,
@@ -33,6 +35,13 @@ pub struct Theme {
     pub shade: Color,
 }
 
+impl Theme {
+    /// A skill a `/<id>` names, drawn as one chip (the composer's and a sent message's).
+    pub fn chip(&self) -> Style {
+        self.btn.add_modifier(Modifier::BOLD)
+    }
+}
+
 pub(super) fn rgb(hex: u32) -> Color {
     Color::Rgb(((hex >> 16) & 0xFF) as u8, ((hex >> 8) & 0xFF) as u8, (hex & 0xFF) as u8)
 }
@@ -56,11 +65,14 @@ pub fn theme() -> &'static Theme {
 }
 
 fn build_theme(light: bool, color: bool, explicit: bool) -> Theme {
-    let s = if explicit { Style::default().bg(rgb(if light { 0xFFFFFF } else { 0x0A0A0A })) } else { Style::default() };
+    let ground = if light { 0xFF_FF_FF } else { 0x0A_0A_0A };
+    let s = if explicit { Style::default().bg(rgb(ground)) } else { Style::default() };
     if !color {
         let rev = s.add_modifier(Modifier::REVERSED);
         return Theme {
             color,
+            ground,
+            ink: 0,
             text: s,
             bold: s.add_modifier(Modifier::BOLD),
             secondary: s,
@@ -98,6 +110,8 @@ fn build_theme(light: bool, color: bool, explicit: bool) -> Theme {
     let fg = |h| s.fg(rgb(h));
     Theme {
         color,
+        ground,
+        ink: text,
         text: if explicit { fg(text) } else { s },
         bold: (if explicit { fg(text) } else { s }).add_modifier(Modifier::BOLD),
         secondary: fg(second),
@@ -123,7 +137,12 @@ fn build_theme(light: bool, color: bool, explicit: bool) -> Theme {
 }
 
 pub fn bot_color(name: &str) -> Color {
-    let hex = match name {
+    rgb(bot_hex(name))
+}
+
+/// A bot color's RGB, the apps' `AvatarPalette`.
+pub fn bot_hex(name: &str) -> u32 {
+    match name {
         "black" => 0x8A8A8A,
         "brown" => 0x936439,
         "red" => 0xFF263C,
@@ -135,8 +154,7 @@ pub fn bot_color(name: &str) -> Color {
         "magenta" => 0xFF309B,
         "gray" => 0x777777,
         _ => 0x1084FE,
-    };
-    rgb(hex)
+    }
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -154,52 +172,6 @@ pub fn glyph(app: &App, m: Mark) -> (&'static str, Style) {
         Mark::Idle => ("○", t.dim),
         Mark::Error => ("×", t.red),
     }
-}
-
-pub(super) fn avatar(app: &App, b: &Bot) -> Line<'static> {
-    let t = theme();
-    if b.group {
-        // A group: its first two bots, like the apps' avatar stack.
-        let mut v: Vec<Span<'static>> = b.members.iter().take(2).map(|m| person(app, m)).collect();
-        v.resize(2, Span::raw(" "));
-        return Line::from(v);
-    }
-    Line::from(if t.color {
-        Span::styled("••", Style::default().fg(t.on_color).bg(bot_color(&b.color)).add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled("[]", t.bold)
-    })
-}
-
-/// One cell for a bot id (its initial on its color) or `"user"` (Y), as in a group's avatar stack.
-pub(super) fn person(app: &App, id: &str) -> Span<'static> {
-    let t = theme();
-    if id == "user" {
-        return Span::styled("Y", t.text.patch(t.btn).add_modifier(Modifier::BOLD));
-    }
-    let Some(b) = app.bots.get(id) else { return Span::styled("?", t.dim) };
-    let initial: String = b.name.chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect());
-    let style = if t.color {
-        Style::default().fg(t.on_color).bg(bot_color(&b.color)).add_modifier(Modifier::BOLD)
-    } else {
-        t.bold
-    };
-    Span::styled(initial, style)
-}
-
-pub const FACE: [&str; 7] = [
-    "⠀⣤⣿⣿⣿⣿⣿⣿⣿⣿⣿⣤⠀",
-    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
-    "⣿⣿⣿⣿⠀⣿⣿⣿⠀⣿⣿⣿⣿",
-    "⣿⣿⣿⣿⣤⣿⣿⣿⣤⣿⣿⣿⣿",
-    "⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿",
-    "⠛⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠛",
-    "⠀⠀⠛⠛⠛⠛⠛⠛⠛⠛⠛⠀⠀",
-];
-
-pub(super) fn face_style(color: &str) -> Style {
-    let t = theme();
-    if t.color { Style::default().fg(bot_color(color)) } else { t.text }
 }
 
 #[cfg(test)]

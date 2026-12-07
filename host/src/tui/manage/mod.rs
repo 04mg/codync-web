@@ -2,11 +2,6 @@
 //! routines, the marketplace (agents, connectors, skills), agent sign-in with its setup
 //! terminal, and the pieces of a message you can act on (reactions, sent files).
 
-#![allow(
-    clippy::many_single_char_names,
-    reason = "key handlers read best with k (key), m / l / f / a (the sheet), n (rows)"
-)]
-
 mod agent;
 mod all_work;
 mod analytics;
@@ -27,6 +22,7 @@ mod network_rules;
 mod network_setup;
 mod older;
 mod pages;
+mod plan;
 mod replies;
 mod routines;
 mod scroll;
@@ -47,6 +43,7 @@ pub use gear::{Gear, GearRow};
 pub use icons::icon_fields;
 pub use library::{ArtifactTitles, LibraryItem};
 pub use login_keys::KeyImport;
+pub(in crate::tui) use market::{choice_label, missing_runtime};
 pub use mcp_access::{
     DraftField as McpDraftField, GROUPS as MCP_GROUPS, McpReply, McpSheet, McpStep, RuleDraft,
     days_left as mcp_days_left,
@@ -57,6 +54,7 @@ pub use network_rules::{RuleField, RuleForm, label, level_detail, level_name};
 pub use network_setup::{CONNECTORS, Setup, SetupField};
 pub use older::OlderThreads;
 pub use pages::Page;
+pub use plan::{PlanFetched, PlanLink, PlanRead, PlanSheet};
 pub use scroll::Scroll;
 pub use skill::SkillSheet;
 pub use threads::{Fetched, ThreadEntries, ThreadSheet};
@@ -106,6 +104,8 @@ pub enum Reply {
     CallEntries(String),
     /// A thread's transcript (`threadEntries`), by thread id.
     ThreadEntries(String),
+    /// `readPlan` for a plan thread's sheet, by the plan's task id.
+    Plan(String),
     /// `send` to a task's thread (the task's id; its thread may change meanwhile): its draft leaves the composer once
     /// the host has the message.
     ThreadSent(String),
@@ -132,6 +132,8 @@ pub enum Reply {
     /// `loginShellVariables`, for the import list of that login profile.
     ShellVariables(String),
     FieldsSaved,
+    /// `installConnector` from a connector's form (its Connect): saved like `FieldsSaved`, and how it ended is reported.
+    ConnectorInstalled,
     /// `renameWork` from a Fields sheet: saved like `FieldsSaved`, and an older thread's row takes the name.
     ThreadRenamed {
         bot: String,

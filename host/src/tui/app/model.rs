@@ -46,7 +46,10 @@ pub enum After {
         asked: Option<crate::chat::work::pull::Pull>,
     },
     Analytics,
+    /// The host rewound this bot's chat (`rewind`): its message goes back to the box.
+    Rewound(String),
     AutoOrder,
+    AutoResend,
     ThreadKeep,
     CredentialsReset,
     History(String),
@@ -72,14 +75,20 @@ pub enum After {
     Mcp(super::super::manage::McpReply),
     /// A move in the Usage chooser, to this row.
     UsageOrder(usize),
+    /// `setProjectSettings` for bot `bot`, whose answer was `before` until it was shown changed: failed, it is
+    /// shown so again (its offer open again).
+    ProjectSettings {
+        bot: String,
+        before: super::project_settings::Answer,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Idle,
     Working,
-    NeedsInput,
-    Error,
+    NeedsYou,
+    Failed,
 }
 
 /// What a bot's row shows, highest priority first.
@@ -238,9 +247,15 @@ impl Entry {
         self.kind == Kind::Notice && self.data["retry"] == true && self.data["runId"].is_string()
     }
 
-    /// A chain stopped at its handoff limit, whose notice lets it go on (`F`, `continueChain`).
+    /// A chain paused near its usage limit, whose notice lets it go on (`F`, `continueChain`).
     pub fn continues(&self) -> bool {
         self.kind == Kind::Notice && self.data["continueChain"] == true
+    }
+
+    /// The plan thread a chat's notice tells of (`planThread`: a plan opened, or work started from it), which `↵`
+    /// opens: its task's id.
+    pub fn plan_thread(&self) -> Option<&str> {
+        (self.kind == Kind::Notice).then(|| self.data["planThread"]["id"].as_str()).flatten()
     }
 
     /// A notice for a bot-to-bot message or request (`chat::team`).

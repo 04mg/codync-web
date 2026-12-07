@@ -7,13 +7,13 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use super::super::app::{App, Background, Bot, Origin, Source, WorkStatus, WorkTask, word};
+use super::super::app::{App, Background, Bot, GroupChat, Origin, Source, WorkStatus, WorkTask, word};
 use super::super::l10n::{fill, tr};
 use super::super::manage::{CutIn, DetailRow, giving_way};
 use super::super::md::{self, truncate, width as w};
 use super::buffer::{centered, frame_box, put, put_line, restyle, rput, u};
 use super::roster::{DOT, dot_style};
-use super::style::theme;
+use super::style::{spin, theme};
 use super::time::{elapsed, span};
 use crate::chat::work::pull::{Pull, State};
 
@@ -123,8 +123,43 @@ fn mark_and_line(app: &App, bot: &str, row: &DetailRow<'_>, task: &WorkTask) -> 
             (DOT.into(), dot_style(Dot::Unread), task.line(), t.secondary)
         }
         (_, WorkStatus::Done) => ("○".into(), t.dim, task.line(), t.secondary),
-        _ => ("●".into(), t.bold, task.line(), t.secondary),
+        _ => (spin(app).into(), t.secondary, task.line(), t.secondary),
     }
+}
+
+/// A group chat's row on the Details page, on `base`: its mark, the group's name, what it does, its time.
+pub(in crate::tui) fn reply_row(
+    buf: &mut Buffer,
+    inner: Rect,
+    y: u16,
+    (selected, base): (bool, Style),
+    app: &App,
+    reply: &GroupChat,
+) {
+    let t = theme();
+    let needs_you = reply.status == WorkStatus::NeedsYou;
+    let (glyph, glyph_style) = if needs_you { ("◆", t.amber) } else { (spin(app), t.secondary) };
+    let x = put(buf, inner.x, y, 3, glyph, glyph_style.patch(base)) + 1;
+    let edge = outside_mark(buf, inner, y, base);
+    let end = rput(buf, edge, y, &elapsed(reply.started_at), t.dim.patch(base)).saturating_sub(1);
+    // One not in this terminal's roster (yet) reads as a group chat, as on the apps.
+    let name = app.bots.get(&reply.group).map_or_else(|| tr("Group chat").into_owned(), |g| g.name.clone());
+    let title = if selected { t.bold } else { t.text };
+    let x =
+        put(buf, x, y, end.saturating_sub(x), &truncate(&name, usize::from(end.saturating_sub(x))), title.patch(base));
+    let line = reply.line();
+    let room = usize::from(end.saturating_sub(x + 3));
+    if room > 3 {
+        let style = if needs_you { t.amber } else { t.secondary };
+        put(buf, x, y, 3, " · ", t.dim.patch(base));
+        put(buf, x + 3, y, u(room), &truncate(line.lines().next().unwrap_or_default(), room), style.patch(base));
+    }
+}
+
+/// At the end of a row outside the thread limit: a faint ⓘ (picking the row says what it means). Returns where the
+/// rest of the row's right side ends.
+fn outside_mark(buf: &mut Buffer, inner: Rect, y: u16, base: Style) -> u16 {
+    rput(buf, inner.right(), y, "ⓘ", theme().dim.patch(base)).saturating_sub(1)
 }
 
 /// A task's row on the Details page, on `base` (its background): its mark or place in line, its title, what it
@@ -138,7 +173,10 @@ pub(in crate::tui) fn work_row(
     bot: &str,
     row: &DetailRow<'_>,
 ) {
-    let (DetailRow::Thread(task) | DetailRow::Waiting(_, task) | DetailRow::Recent(task)) = row else { return };
+    let (DetailRow::Plan(task) | DetailRow::Thread(task) | DetailRow::Waiting(_, task) | DetailRow::Recent(task)) = row
+    else {
+        return;
+    };
     let t = theme();
     let (glyph, glyph_style, line, line_style) = mark_and_line(app, bot, row, task);
     // A place in line past the ninth is two cells wide.
@@ -146,15 +184,21 @@ pub(in crate::tui) fn work_row(
     if let Some(source) = source_mark(app, task) {
         x = put(buf, x, y, 14, &source, t.dim.patch(base)) + 1;
     }
-    let mut right = rput(buf, inner.right(), y, &time(task), t.dim.patch(base));
+    let edge = if row.outside() { outside_mark(buf, inner, y, base) } else { inner.right() };
+    let mut right = rput(buf, edge, y, &time(task), t.dim.patch(base));
     // Its pull request's number in its state's color, before the time.
     if let Some(pr) = &task.pr {
-        let gap = u16::from(right < inner.right());
+        let gap = u16::from(right < edge);
         right = rput(buf, right - gap, y, &format!("#{}", pr.number), pull_style(pr).patch(base));
+    }
+    // A plan's latest saved version, before the time.
+    if let Some(doc) = &task.plan_doc {
+        let gap = u16::from(right < edge);
+        right = rput(buf, right - gap, y, &format!("v{}", doc.version), t.secondary.patch(base));
     }
     let end = right.saturating_sub(1);
     let title = if selected { t.bold } else { t.text };
-    let x = put(
+    let mut x = put(
         buf,
         x,
         y,
@@ -162,6 +206,10 @@ pub(in crate::tui) fn work_row(
         &truncate(&task.title, usize::from(end.saturating_sub(x))),
         title.patch(base),
     );
+    // Its thread runs on a fallback: `b` on the thread page switches back.
+    if task.fallback.is_some() && end > x + 2 {
+        x = put(buf, x, y, 2, " ↪", t.dim.patch(base));
+    }
     let room = usize::from(end.saturating_sub(x + 3));
     if room > 3 {
         put(buf, x, y, 3, " · ", t.dim.patch(base));
@@ -173,7 +221,7 @@ pub(in crate::tui) fn work_row(
 /// bot's own work), the picked one does.
 pub(super) fn cut_in(buf: &mut Buffer, area: Rect, app: &App, c: &CutIn) {
     let t = theme();
-    let work = app.box_of(&c.bot).0;
+    let work = app.box_of(&c.bot).work;
     let threads = giving_way(work);
     let r = centered(area, 76, u(threads.len()) + 8);
     let cutting = work.iter().find(|i| i.id == c.task).map_or("", |i| i.title.as_str());
@@ -268,7 +316,8 @@ mod tests {
             &mut app,
             &json!([
                 {"id": "n", "title": "Fix login", "status": "needsYou", "thread": "thread-n"},
-                {"id": "w", "title": "Write docs", "status": "working", "activity": "Reading files"},
+                {"id": "w", "title": "Write docs", "status": "working", "activity": "Reading files",
+                    "fallback": {"step": 1, "agent": "codex", "head": {"agent": "claude"}}},
                 {"id": "q", "title": "Refactor", "status": "waiting", "wait": {"kind": "behind", "ahead": 1}},
                 {"id": "d", "title": "Old", "status": "done", "startedAt": 1000, "endedAt": 66_000, "result": "All good."},
                 {"id": "f", "title": "Broken", "status": "failed", "result": "it could not start: no agent\nmore"},
@@ -303,7 +352,7 @@ mod tests {
         });
         let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
         assert_eq!(lines[0], "◆ Fix login · Run tests", "what its card asks");
-        assert_eq!(lines[1], "● Write docs · Reading files");
+        assert_eq!(lines[1], "⠋ Write docs ↪ · Reading files", "a thread on a fallback");
         assert_eq!(lines[2], "2 Refactor · 1 ahead");
         assert!(lines[3].starts_with("○ Old · Done") && lines[3].ends_with("1m05s"), "{lines:?}");
         assert_eq!(lines[4], "! Broken · it could not start: no agent", "why, on one line");
@@ -378,11 +427,11 @@ mod tests {
             }
         });
         let lines: Vec<&str> = lines.iter().map(|l| l.trim_end()).collect();
-        assert_eq!(lines[0], "● ↻ Morning summary · Working", "a routine's run");
+        assert_eq!(lines[0], "⠋ ↻ Morning summary · Working", "a routine's run");
         assert_eq!(lines[1], "◆ Mika › Review the PR · Squash or merge?", "the asking bot, and the choice's question");
         assert_eq!(lines[2], "1 Elsewhere · Waiting", "a bot on another computer: nothing");
         assert_eq!(lines[3], "2 Gone · Waiting", "a bot no longer here: nothing");
-        assert_eq!(lines[4], "● Own · Working", "a source this terminal doesn't know reads as the bot's own");
+        assert_eq!(lines[4], "⠋ Own · Working", "a source this terminal doesn't know reads as the bot's own");
         assert_eq!(lines[5], "◆ Login · Needs Kimi Code sign-in", "the agent its sign-in card in the chat waits on");
     }
 
@@ -404,7 +453,7 @@ mod tests {
         assert!(at("Let \"Refactor\" cut in").is_some(), "{lines:?}");
         assert!(at("Every thread is busy. Pick the task that gives way:").is_some(), "{lines:?}");
         let first = at("◆ Fix login · Needs you").expect("what needs you first");
-        assert_eq!(at("● Write docs · Reading files"), Some(first + 1));
+        assert_eq!(at("⠋ Write docs · Reading files"), Some(first + 1));
         assert!(at("↵ Cut in · esc Cancel").is_some());
 
         // A routine's run and another bot's request are stopped, never set aside: the dialog doesn't list them.
@@ -419,6 +468,6 @@ mod tests {
         );
         let lines = screen(area, |buf| cut_in(buf, area, &app, &ask));
         let listed = |text: &str| lines.iter().any(|line| line.contains(text));
-        assert!(listed("● Write docs") && !listed("Morning summary") && !listed("Review the PR"), "{lines:?}");
+        assert!(listed("⠋ Write docs") && !listed("Morning summary") && !listed("Review the PR"), "{lines:?}");
     }
 }

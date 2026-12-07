@@ -5,7 +5,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
@@ -27,8 +26,7 @@ data class Bot(
     val loginProfile: String? = null,
     val cwd: String = "",
     val managedWorkspace: Boolean = false,
-    val permission: String = "ask",
-    /** The agent mode it works in ([AgentMode]); null for the agent's default. */
+    /** The agent mode it works in ([AgentMode], its permissions); null for the agent's default. */
     val mode: String? = null,
     val model: String? = null,
     /** The model's own settings (effort, fast…): agent option id → value. */
@@ -60,6 +58,8 @@ data class Bot(
     val compaction: Compaction? = null,
     /** The sizes its agent's window allows; null until the agent has told its window. */
     val compactionTokens: CompactionTokens? = null,
+    /** Where the agent compacts on its own by the user's settings (Claude Code's `autoCompactWindow`), shown beside Auto; null when unknown. */
+    val agentCompactSize: Long? = null,
     /** Moves whenever memory changes, so an open memory screen fetches it again. */
     val memoryRev: Long? = null,
     val autoName: Boolean = false,
@@ -68,6 +68,7 @@ data class Bot(
     val workingChat: String? = null,
     val lastMessage: String? = null,
     val lastAt: Long = 0,
+    @Serializable(with = BotStatusSerializer::class)
     val status: String = "idle",
     val activity: String = "",
     val backend: String = "",
@@ -92,9 +93,9 @@ data class Bot(
     val fallbacks: List<Fallback>? = null,
     /** The bot may set its own fallbacks, for example when the user asks it to; null from an older host. */
     val selfFallbacks: Boolean? = null,
-    /** Advisor mode: the agent its threads run on; null when they run on the bot's own. */
+    /** Thread settings: the agent its threads run on; null when they run on the bot's own. */
     val threadAgent: Fallback? = null,
-    /** In Advisor mode, the threads' fallbacks; null from an older host (no Advisor mode there). */
+    /** With Thread settings on, the threads' fallbacks; null from an older host (no Thread settings there). */
     val threadFallbacks: List<Fallback>? = null,
     /** The fallback it runs on right now; null on its own agent. */
     val agentStep: AgentStep? = null,
@@ -108,19 +109,27 @@ data class Bot(
     @Serializable(with = WorkSerializer::class)
     val work: List<WorkTask> = emptyList(),
     /** The most threads it runs at once; null from a host before the box. */
-    // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
-    @JsonNames("maxAgents")
     // Unlimited goes as null; none is left out, so the mirror's copy reads back as it was.
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @Serializable(with = MaxThreadsSerializer::class)
     val maxThreads: Int? = null,
+    /** Its group chats that work now (or wait on the user in their group), oldest first: threads outside its box
+     *  and its seats. Empty from a host before them. */
+    @Serializable(with = GroupChatsSerializer::class)
+    val groupChats: List<GroupChat> = emptyList(),
     /** A thread that starts while another of its threads works in the same repository gets a git worktree of its own; null from an older host. */
-    // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
-    @JsonNames("taskWorktrees")
     val threadWorktrees: Boolean? = null,
-    /** Near its agent's usage limit (over 75% of a window) it runs one thread at a time; off, up to [maxThreads]. Null from
-     *  an older host: no setting to show. */
+    /** Usage limits, the bot's usage brakes (off by default). Past [slowNearLimitPercent] of its agent's usage limit it runs
+     *  one thread at a time; off, up to [maxThreads]. Null from an older host: no setting to show. */
     val slowNearLimit: Boolean? = null,
+    val slowNearLimitPercent: Int? = null,
+    /** Past [pauseNearLimitPercent] of an agent's usage limit, work bots hand each other without the user pauses for a
+     *  Continue. Null from an older host: no setting to show. */
+    val pauseNearLimit: Boolean? = null,
+    val pauseNearLimitPercent: Int? = null,
+    /** Its limits on runaway work, by key (`limits`, each off by default; a group's on its room turns). Null from an older
+     *  host: none to show. Keys this app doesn't know are kept and never shown. */
+    val limits: Map<String, Limit>? = null,
     /** Its folder is in a git repository: where [threadWorktrees] matters. */
     val gitRepo: Boolean = false,
     /** The user's folders it sends work to, the first its default; empty from a host before projects (`hello.projects`). */
@@ -138,6 +147,8 @@ data class Bot(
     @Serializable(with = OutsideSerializer::class)
     val outside: Outside? = null,
     val customIcon: CustomIcon? = null,
+    /** Its default project's agent settings and whether its chat uses them; null without any, and from an older host. */
+    val projectSettings: ProjectSettings? = null,
 ) {
     /** Whether its saved project [path] is in a git repository; false for one it hasn't saved yet. */
     fun isGitProject(path: String): Boolean = projects.zip(projectGitRepos).any { (project, git) -> project == path && git }
@@ -169,7 +180,7 @@ data class Bot(
     val outsideStartedAt: Long? get() = if (outside != null) outside.startedAt else startedAt
 
     /** Working anywhere: its own chat, a room or a routine. */
-    val isWorking: Boolean get() = status in listOf("working", "needsInput")
+    val isWorking: Boolean get() = status in listOf("working", "needsYou")
     /** Working right now in this chat (its own, or a group it's in). */
     fun isWorking(chat: String): Boolean = isWorking && (workingChat ?: id) == chat
 }

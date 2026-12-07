@@ -7,6 +7,91 @@ released version's section; a version without one gets the PRs' "What's New: And
 else a generic "Bug fixes and improvements" line. Delete old sections.
 -->
 
+## 2.58.2
+### zh-Hant
+- Bot 或 thread 請你做選擇（選擇卡片），或 thread 問 bot 問題時，不再停下來等答案：問完就繼續做別的事。卡片會一直開著直到你回答（不再四分半鐘後過期），你的選擇會成為下一則訊息送回去；thread 會等你的選擇再接著做。
+- Bot 在群組裡就是它的另一個聊天：工具和規則跟自己的聊天一樣。成員把結論變成自己的工作，在群組貼「已開始：…」，做完由 bot 在群組說結果；在群組設的跟進也回到群組，群組的決定會記進 bot 的記憶。
+- 手機和電腦之間的加密（連線、離線排隊的訊息、通知內容）改用後量子 X-Wing，日後的量子電腦也解不開現在錄下的流量。電腦需要 Codync 2.58.1 以上，較舊的會顯示「更新電腦上的 Codync」；不必重新配對。
+- 新的計劃 thread：聊天打 /plan 加主題（或 + 選單「計劃」），bot 在另一個 thread 只讀不改地跟你擬計劃；你按「開始工作」才照計劃開工。
+- 只送出 /new 就開始新會話；聊天出現「新會話」分隔線，上面的訊息 agent 不再讀到。
+- 進行中的 thread 會顯示「在背景執行」「等待對話回覆」「正在寫報告」等狀態；背景工作不會被當成卡住，沒事做的 thread 會立刻被要求交報告。
+- 備援可選同帳號的另一個模型（Opus 用完改用 Sonnet），對話留在同一個 session。
+- 聊天裡的檔案按「下載」會直接存到手機的「下載」資料夾（Codync 子資料夾），卡片顯示「已存到「下載」」；要傳到其他 app，長按卡片選「分享」，看大圖時也有分享按鈕。
+- 訊息開頭的 agent 技能（如 /ego-browser）也會變成膠囊，仍照打的交給 agent。
+- 「刪除舊的 thread」預設改為 30 天後，沒選過的電腦會刪掉結束超過 30 天的 thread；之前選過「永久保留」的也算沒選過，想保留請到「電腦」再改成「永久保留」。
+- 核准卡片的選項一律顯示 agent 自己的文字，說清真正範圍。
+- 網路（不同電腦的 bot 互傳訊息）正式推出，不再標示「測試版」。
+- 送出的訊息會從輸入框上緣浮現；往上捲時送出也會回到最新訊息。
+- Bot 接力工作不再連續 8 步就停。Bot 設定新增「限制」區塊，收進所有自動剎車（放慢、暫停、背景工作、等待中的請求與任務、跟進、例行任務、建立 bot、看門狗），每個都預設關閉、數值可調；群組與「網路」也有自己的限制。
+- Bot 詳細資料的「Thread」也列出不佔名額的 thread 和群組聊天（另一張虛線外框的卡片，ⓘ 說明）。
+- App 的連線、遠端螢幕與語音通話改用後量子加密（X25519MLKEM768），今天被錄下的流量，未來的量子電腦也解不開。
+- 記憶的「整理」（dreaming）失敗時不再無聲無息：Dreams（夢境）分頁會顯示「整理記憶失敗」、時間、連續失敗次數和 agent 的錯誤訊息，直到下一次成功為止。Claude Code 透過 settings.json 的 env 設定 gateway 的使用者，整理、自動命名和通話標題現在也會走那個 gateway。
+- Bot 詳細資料裡需要你的 thread 點下去會打開它，卡片在裡面；等用量重置的也不會再點了沒反應。
+- / 指令一律以膠囊顯示，圖示標出來源（技能、外掛、MCP；agent 自己的指令和技能用該 agent 的 logo）；/fast 移出清單，快速模式改在模型面板切換。
+- Threads 列表打開時照上次的順序，不再重新排列。
+- 連不上的電腦，標題上多了「重新連線」按鈕：點一下立刻重試，重試中顯示轉圈。
+- 清單、聊天和 thread 捲到標題列、輸入框或分頁列底下時，淡出更柔和平順，不再有一條明顯的切線。
+- Agent logo 一律用官方顏色；黑色 logo 在深色模式下為白色。
+### en-US
+- A bot or thread that asks you to choose (a choice card), or a thread that asks its bot a question, no longer sits waiting for the answer: it asks and moves on. The card stays open until you answer (it no longer expires after four and a half minutes), and your choice reaches it as your next message; a thread waits for your choice, then goes on with it.
+- A bot in a group is another chat of the bot's, with its own chat's tools and rules: it turns the group's decision into its own task, posts Started: … and tells the group how it went; follow-ups set in a group come back there, and the group's decisions go into the bot's memory.
+- Encryption between your phone and computers (the connection, messages waiting for an offline computer, notification text) is now post-quantum X-Wing, so traffic recorded today can't be opened later by a quantum computer. Computers need Codync 2.58.1 or newer; an older one shows Update Codync on it. No pairing again.
+- New plan threads: /plan and a topic (or Plan in the + menu) plans the work with you in a thread that only reads; work starts only when you tap Start working.
+- Send /new alone to start a new session; a New session divider marks where the agent stops reading.
+- A working thread shows what it waits on (In the background, Waiting for the chat's answer, Writing its report); background work is never taken for stuck, and an idle thread is asked for its report right away.
+- Fallbacks can use another model on one account.
+- Download saves a file to Downloads/Codync; hold the card to Share it.
+- A skill at the start (like /ego-browser) shows as a capsule too.
+- Old threads are deleted after 30 days unless kept in Computers.
+- Approval answers use the agent's own words.
+- Network (bots messaging across computers) is out of beta.
+- A sent message rises in and brings the chat back down.
+- Bot chains no longer stop at 8 steps. New Limits section in bot settings holds every automatic brake (slow down, pause, background work, waiting requests and tasks, follow-ups, routines, bots it creates, watchdog), each off by default and adjustable; groups and Network have their own.
+- Bot details' Threads also list threads outside the limit and group chats, in a second, dashed card with an ⓘ.
+- The app's connections, remote screen, and voice calls now use post-quantum encryption (X25519MLKEM768), so traffic recorded today stays sealed against future quantum computers.
+- When dreaming fails, the Dreams tab now says so: when, how many times in a row, and the agent's error, until a run goes through. If Claude Code reaches Anthropic through a gateway set in its settings.json env, dreaming, automatic names and call titles now use it too.
+- A thread that needs you opens from a bot's details, its card inside; one waiting for a usage limit used to do nothing.
+- / commands show as capsules with an icon for their source (the agent's logo for its own); Fast mode moved out of the / list to the model panel.
+- Threads list keeps its order on open.
+- An offline computer's heading has a Reconnect button: tap to try again now, with a spinner while it tries.
+- Lists, chats and threads now fade out more softly where they scroll under the header, the message box or the tab bar, with no visible cut line.
+- Agent logos keep their official colors everywhere; black marks turn white in dark mode.
+
+## 2.57.2
+### zh-Hant
+- 壓縮對話移到模型面板底部中間。
+- 「顧問模式」改名為「Thread 設定」。
+- 「設定」新增每週用量卡片。
+- 模型按鈕標出備援、可切回；用量重置或斷網恢復後自動重送。
+- 連接器有自己的頁面，按「連線」才連。
+- 「依狀態分組」取代「依狀態排序」，標題附數量。
+- 專案的 agent 設定即時連結，可依 agent 收合、篩選。
+- Bot 開的 thread 預設不顯示狀態。
+- Thread 右上角：用量圓環、「再試一次」和「…」選單。
+- 接近用量上限的工作會寫原因，也可選擇放慢。
+- 「推理強度」滑桿有觸感回饋；Android 12 以下打開 artifact 不再閃退。
+- 分頁通知點變小；新載入圖示；可跨電腦拖曳排序 bot。
+- 移除的連接器或技能不再顯示已加入；缺執行環境會標示。
+- 權限在模型面板右下角選。
+- 技能在輸入框裡是膠囊；中間打 / 也列出 agent 技能。
+- 確認對話框的按鈕並排；長按自己的訊息可回溯聊天。
+- 開發伺服器開了很多埠時，列上仍看得到它的名稱。
+- 遠端螢幕在外更順。
+- 隱藏的 bot 在列表底部「已隱藏」，長按取消隱藏。
+
+### en-US
+- Summarize: model panel. Advisor mode → Thread settings.
+- Settings: weekly usage.
+- Fallbacks: back, resend; offline waits.
+- Group by status; agent settings fold, filter.
+- Thread menu, usage, Try again; bot threads hide status.
+- Near limits: why; Slow down.
+- Effort haptics; Android ≤12 fix. Connectors: own page.
+- Permissions: model panel. Skill capsules, / mid-text.
+- Rewind: long-press a message.
+- Dev servers keep names; remote screen smoother.
+- Hidden bots: Hidden section.
+
 ## 2.56.0
 ### zh-Hant
 - 通知改成小圓點：白色是新回覆，琥珀色等你回應，珊瑚紅是 thread 失敗；只有你開的 thread 會通知。
@@ -29,30 +114,25 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 
 ## 2.55.0
 ### zh-Hant
-- Thread 的 GitHub PR 依狀態上色顯示在上方與清單中，點一下打開。
-- 開新 thread 可選資料夾和模型，thread 裡也能換模型。
-- 背景工作顯示在輸入框上方，跑完後 Claude Code 會自己接著處理。
-- 資料夾選擇器的最近資料夾集中在一張卡片，並有「取消」。
-- 推理強度旁顯示目前程度；「快速模式」改成開關。
-- Codync 建立的資料夾顯示「專屬資料夾」；無 bot 的 thread 歸在「No bot」。
-- 打字時新訊息不再和輸入框重疊。
-- 擴充套件多了「登入設定」；登入代理時可「複製連結」和「貼上」。
-- 在 bot 聊天輸入 `/side` 可在它忙時問進度（Claude Code）。
-- 關掉安裝畫面後安裝會在電腦上繼續，失敗可重試。
-- 透過 MCP 開始的 thread 會標示來源 App，手機也能撤銷 MCP App。
-- Routine 設定改成三組卡片，頻率和星期直接點選。
-- bot 的「同時幾個 thread」多了「不限」。
-- 「網路」頁列出雲端助理（如 chatgpt@cloud）、它的信與存取規則。
+- 通知改成小圓點：白色是新回覆，琥珀色等你回應，珊瑚紅是你開的 thread 失敗；只有你開的 thread 會通知。
+- Thread 的 GitHub PR 依狀態上色顯示，點一下打開。
+- 新 thread 可選資料夾，也能換模型、agent、登入；無 bot 的 thread 沿用上次的 agent 和模型。
+- 背景工作顯示在輸入框上方。
+- 資料夾選擇器有最近資料夾和「取消」；「快速模式」改成開關。
+- 無 bot 的 thread 歸在「No bot」；新訊息不再和輸入框重疊。
+- 擴充套件多了「登入設定」；`/side` 可問忙碌 bot 的進度。
+- 安裝在背景繼續，失敗可重試；Routine 設定更簡單；「同時幾個 thread」可設「不限」。
+- MCP 開始的 thread 標示來源 App，手機可撤銷 MCP App。
+- 「網路」頁列出雲端助理、它的信與存取規則。
 
 ### en-US
-- Threads show their PR, colored by state; tap to open.
-- New threads: pick the folder and model.
-- Background work shows above the message box.
-- Folder picker: recents, Cancel.
-- Effort shows its level; Fast mode switch.
-- Bot-less threads: Own folder, one No bot group.
-- Replies no longer cover the message box.
+- Dots, not numbers: white for a reply, amber waits on you, coral for a failed thread; only your threads notify.
+- Threads show their PR by state; tap to open.
+- Threads: pick folder, model, agent, login.
+- Background work shows above the box.
+- Folder recents, Cancel; Fast mode switch.
+- No bot threads: one group, last agent/model.
 - Login profiles; `/side` for busy bots.
-- Background installs; simpler routines; Unlimited threads.
+- Background installs; simple routines; no thread cap.
 - MCP threads name their app.
-- Network: assistants, mail, access rules.
+- Network: assistants, mail, access.

@@ -145,6 +145,9 @@ async fn check_ins_wait_while_the_plan_is_nearly_used_up() {
     f.hub.update_usage(|usage| *usage = used(40.0));
     assert!(!check_in_waits(&f.hub, &routine, &lead, &scheduled));
     f.hub.update_usage(|usage| *usage = used(90.0));
+    assert!(!check_in_waits(&f.hub, &routine, &lead, &scheduled), "off unless the user turns the brake on");
+    f.hub.update_bot(&json!({"id": lead, "limits": {"backgroundNearLimit": {"on": true}}})).unwrap();
+    f.hub.update_usage(|usage| *usage = used(90.0));
     assert!(check_in_waits(&f.hub, &routine, &lead, &scheduled));
     assert!(!check_in_waits(&f.hub, &routine, &lead, &test), "a test run the user asked for still runs");
     assert!(!check_in_waits(&f.hub, "another", &lead, &scheduled), "the user's own routines still run");
@@ -168,7 +171,7 @@ async fn the_lead_speaks_first_on_a_call() {
     assert_eq!(opening.data["call"], "c1", "the opening is the call's, kept in its conversation");
 
     // A lead whose last turn failed still opens the next call.
-    f.hub.set_runtime(&lead, |r| r.status = BotStatus::Error);
+    f.hub.set_runtime(&lead, |r| r.status = BotStatus::Failed);
     call_started(&f.hub, &lead, None).unwrap();
     until(|| f.agent_texts(&lead).len() == 2, "the lead opens again").await;
     f.shutdown().await;

@@ -91,8 +91,7 @@ data class Entry(
             text.trim().trim('"', '.', '*').lowercase().let { it.isEmpty() || it == "(pass)" || it == "pass" }
 
         fun decode(value: JsonObject): Entry {
-            // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0.
-            val entry = WireJson.decodeFromJsonElement<Entry>(value).threadNamed()
+            val entry = WireJson.decodeFromJsonElement<Entry>(value)
             require(entry.id.isNotBlank() && entry.botId.isNotBlank() && entry.kind.isNotBlank() && entry.seq >= 0 && entry.rev >= 0) {
                 "The computer sent an invalid conversation update."
             }
@@ -225,6 +224,10 @@ sealed interface MirrorEvent {
     data class Name(val name: String) : MirrorEvent
     /** The computer's automatic bot order was switched (from any device): live only, its `hello` says it from now on. */
     data class AutoOrder(val enabled: Boolean) : MirrorEvent
+    /** *Show bot threads' status* was switched (from any device): live only, its `hello` says it from now on. */
+    data class BotThreadStatus(val enabled: Boolean) : MirrorEvent
+    /** *Resend when the limit resets* was switched (from any device): live only, its `hello` says it from now on. */
+    data class AutoResend(val enabled: Boolean) : MirrorEvent
     /** How many days after a thread last finished the computer deletes it (0: never) changed (from any device): live only, its `hello` says it from now on. */
     data class ThreadKeepDays(val days: Int) : MirrorEvent
     /** A workflow changed. Live only, no `rev`, so it never moves the sync cursor. */
@@ -244,8 +247,7 @@ sealed interface MirrorEvent {
             "bot" -> BotChanged(HostClient.decode(value.getValue("bot").jsonObject))
             "entry" -> EntryChanged(Entry.decode(value.getValue("entry").jsonObject))
             // One this app can't read is passed over: the catch-up carries none, and the thread's page fetches them again.
-            // Hosts before 2.51.0: goes when MIN_HOST reaches 2.51.0 (`taskEntry`, [threadOfEntryEvent]).
-            "threadEntry", "taskEntry" -> runCatching { ThreadEntryChanged(requireNotNull(value.threadOfEntryEvent()), Entry.decode(value.getValue("entry").jsonObject)) }
+            "threadEntry" -> runCatching { ThreadEntryChanged(requireNotNull(value.text("thread")), Entry.decode(value.getValue("entry").jsonObject)) }
                 .getOrDefault(Ignored)
             "usage" -> Usage(value.getValue("usage").jsonObject)
             "screen" -> Screen(value.getValue("screen").jsonObject)
@@ -262,6 +264,8 @@ sealed interface MirrorEvent {
             "agentSetups" -> AgentSetups(AgentSetup.list(value["setups"]))
             "name" -> value.text("name")?.let(::Name) ?: Ignored
             "autoOrder" -> value["enabled"]?.jsonPrimitive?.booleanOrNull?.let(::AutoOrder) ?: Ignored
+            "botThreadStatus" -> value["enabled"]?.jsonPrimitive?.booleanOrNull?.let(::BotThreadStatus) ?: Ignored
+            "autoResend" -> value["enabled"]?.jsonPrimitive?.booleanOrNull?.let(::AutoResend) ?: Ignored
             "threadKeepDays" -> runCatching { value["days"]?.jsonPrimitive?.intOrNull }.getOrNull()?.let(::ThreadKeepDays) ?: Ignored
             // A workflow event this app cannot read is ignored. It has no rev, so sync does not rewind.
             "workflow" -> runCatching { workflowEvent(value) }.getOrDefault(Ignored)

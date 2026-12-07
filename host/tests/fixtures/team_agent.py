@@ -45,8 +45,9 @@ def mcp_call(server_name, tool, arguments):
         assert any(t["name"] == tool for t in tools["result"]["tools"])
         if server_name == "team":
             assert {"list_bots", "message_bot"} <= {t["name"] for t in tools["result"]["tools"]}
-            roster = rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})
-            assert any(b["id"] == arguments["botId"] for b in json.loads(roster["result"]["content"][0]["text"])["bots"])
+            roster = json.loads(rpc(3, "tools/call", {"name": "list_bots", "arguments": {}})["result"]["content"][0]["text"])
+            # The roster comes a page at a time: on a later page (a sandbox full of bots) the target isn't in the first.
+            assert roster.get("next") or any(b["id"] == arguments["botId"] for b in roster["bots"])
         response = rpc(4, "tools/call", {"name": tool, "arguments": arguments})
         mcp.stdin.close()
         return response["result"]
@@ -138,7 +139,8 @@ def prompt(request):
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
         send({"id": request["id"], "result": {"stopReason": "end_turn"}})
         return
-    if text.split("\n\n")[-1] == "CHAIN":
+    # A note the host adds after the user's words for some agents (Claude Code's add_task hint) isn't the command.
+    if [p for p in text.split("\n\n") if not p.startswith("[Codync: If this needs")][-1] == "CHAIN":
         reply = chain()
         if "Your final reply goes back to" in text:
             # A request turn messages no one: it hands the chain back in its reply.
@@ -238,6 +240,15 @@ def prompt(request):
         reply = "reply: group" if last.startswith("User:") else "(pass)"
         if last.startswith("User:") and "PING" in last:
             reply = "@b over to you"
+        # Speaking up by itself (a report, a follow-up): what it says comes from what it speaks up about.
+        if "nobody asked, you speak up" in text:
+            reply = "(pass)" if "SPEAK_SILENT" in text else "@b take a look" if "SPEAK_NAME_B" in text else "Told the room"
+        # Asked once by who spoke up: naming another pulls nobody in.
+        if "@b take a look" in last:
+            reply = "@c your turn"
+        # Members that keep asking each other: only the room's limit ends it.
+        if "BOUNCE" in last:
+            reply = "@Alpha @Beta BOUNCE"
         if "REACT" in last:
             response = mcp_call("chat", "react", {"emoji": "👍", "to": "user"})
             assert not response.get("isError"), response

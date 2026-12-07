@@ -56,7 +56,7 @@ export function ComputersView() {
   const addSSH = (host: string) => setEditing({ profile: { ...newSSHProfile(window.codync.hostPort), host }, isNew: true })
 
   return (
-    <div className="settings-computers">
+    <div className="settings-computers scroll-edges">
       <VStack gap={44} className="settings-computers-content">
         {/* With this computer present, the SSH computers sit in its "can use" section. */}
         {managed.filter((store) => !app.local || store === app.local).map((store) => (
@@ -283,6 +283,15 @@ function ManagedComputerCard({ store, ssh: overSSH, nested = false }: { store: B
                 onChange={(days) => void store.setThreadKeepDays(days).catch((e: unknown) => store.setError(errorText(e)))}
               />
             </ValueRow>
+          ) : null,
+          // Hosts before it neither wait for a limit to reset nor send again.
+          online && store.autoResend !== undefined ? (
+            <Switch key="auto-resend" on={store.autoResend} onChange={(on) => void store.setAutoResend(on).catch((e: unknown) => store.setError(errorText(e)))}>
+              <span className="settings-stack">
+                <Text>{tr('Resend when the limit resets')}</Text>
+                <Text size="caption" tone="secondary">{tr('When every agent of a bot is out of usage, its message waits and goes out again once the first limit resets. Off: it tries the agent that recovers first.')}</Text>
+              </span>
+            </Switch>
           ) : null,
           // On macOS and Windows this computer's Codync is this app: its version and update are on the Updates page.
           // Kept while an update asked from here restarts the computer: its spinner says it's updating.
