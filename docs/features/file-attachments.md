@@ -31,7 +31,8 @@ Files travel in both directions: users attach inputs, and bots explicitly share 
   its own tools (Claude and Codex read images too). The entry keeps `attachments: [{id, name, size}]`
   for display.
 - A queued message taken back (`unqueue`) deletes its uploads: the bot finds nothing of it in its folder, and
-  `readUpload` refuses them. A message Stop dropped keeps its files, for the chat's *Not sent* row.
+  `readUpload` refuses them. One brought back to the box (`recallQueued`) keeps them: the clients send them again by
+  their upload ids, and the host deletes those no message went out with a day later. A message Stop dropped keeps its files, for the chat's *Not sent* row.
 - Files don't go through the relay mailbox: while the computer is offline, a message with files
   waits in the composer's send button (disabled) instead. A failed send keeps its files on the device
   for Resend until the app quits. After that the iPhone and desktop refuse Resend with an error and the
@@ -68,14 +69,16 @@ Files travel in both directions: users attach inputs, and bots explicitly share 
 
 ## Files from a bot
 
-In its own chat, a bot calls the built-in chat MCP tool
+In its own chat or its chat in a group, a bot calls the built-in chat MCP tool
 `send_file {path, name?, text?, reply_to?}`. Paths may be absolute or relative to its working directory.
 The optional name is a display filename without folders; `text` makes the file
 [a voice note inside its message](#a-voice-note-inside-its-message), and `reply_to` quotes a message above the card
 ([bots quote too](groups-and-replies.md#bots-quote-too)). Any regular file type is
 accepted, including binary, hidden, extensionless and empty files, up to 100 MiB.
-Directories and special files are refused. Group, routine and delegated turns cannot
-publish files.
+Directories and special files are refused. In a group the file posts in the room as the bot's
+message, saved with the bot's files like one from its own chat. Routine and delegated turns cannot
+publish files. Analytics: `file_shared {source: chat | group | thread, voiceNote, outcome, error?}` from the bot's actor,
+the refusal's category in `error` (`not_here`, `no_turn`, `busy`, `cancelled`, `unreadable`, `not_voice`).
 
 The host streams a snapshot into `~/.codync/bots/<bot>/files/<fileId>` and records
 its byte size and SHA-256 before publishing a final agent entry with
@@ -92,7 +95,7 @@ the entry's filename/size text fallback. No version or compatibility floor chang
 
 The authenticated `readFile {entryId, fileId, offset}` API requires a nonnegative
 integer offset within the saved size and a file belonging to that final agent entry
-in an undeleted bot's own chat. Existing caller permissions apply: paired
+in an undeleted bot's own chat, or in a group it posted there. Existing caller permissions apply: paired
 clients need Control access. It returns `{data: <base64>, size}` in chunks of at most
 384 KiB over loopback, SSH, direct encrypted and relay transports.
 
@@ -153,6 +156,42 @@ voice note sent without `text` keeps its own card. Older clients show the card a
 Analytics: the host reports `voice_note_sent`, and each app `voice_note_played` (`played`, or
 `failed` with the step that broke: `load` or `playback`) when a tap starts a note from its beginning; never the file or the text
 ([event catalog](../reference/analytics-events.md)).
+
+### Previews
+
+A small PDF or text file a bot shared opens in the app. The host alone decides which: it stamps
+`preview` on the file (`chat::files::stamp_previews`), `pdf` for a `.pdf` up to 20 MiB, `text` for
+text, Markdown, data and source files (the `TEXT_EXTENSIONS` list) up to 1 MiB. It is stamped on
+reading too, so files shared before previews existed have it; the store schema moved to 18 for that,
+which makes clients fetch the conversation again. A file without `preview` (another type, too large,
+an older host) is a plain card that only downloads. Additive: no `minApp` or `minHost` change.
+
+A tap or click on such a card or Library row opens the preview (it is the card's first action, also
+for Enter and screen readers; **Preview** is in its menu); the download button is unchanged. The
+viewer is a sheet titled with the file name, with the download (iPhone: share sheet) action. It reads
+the file through `readFile`, checks size and SHA-256, shows progress (`{received} of {size}`),
+**Couldn't open the file** with Retry when the transfer fails, and **Can't preview this file here**
+with Download when the content isn't what its name says (no `%PDF-` header, a locked or damaged PDF,
+text that isn't UTF-8). Closing it cancels the transfer and drops the copy.
+
+The content is untrusted. Text, HTML and SVG included, is shown as its source and never rendered or
+run. Links in a PDF open nothing. The desktop checks only the `%PDF-` header: a damaged or locked PDF
+shows the built-in viewer's own error or password prompt, which the app can't observe, and counts as
+opened.
+
+- iPhone: PDFKit's `PDFView`; the file is read into memory and never written to disk.
+- Android: `PdfRenderer` in an isolated process (`isolatedProcess`), since the parser reads an
+  untrusted file; a temporary file in the cache, deleted on close.
+- Desktop: Electron's built-in PDF viewer on the bytes served from `codync-preview://<file id>`
+  (`main/previews.ts`), an origin apart from the app's, kept in memory; that frame can't navigate and
+  no link opens while it shows.
+- Terminal UI: none, a terminal can't draw a PDF; `f` saves the file as before.
+
+Files the user attached are not previewed (images show as before): `readUpload` carries no digest, so
+they would need their own integrity rule first.
+
+Analytics: each app sends `file_preview_opened {kind, outcome, error?}` once per opening, never the
+file or its name.
 
 This feature adds no previews of other file types, folder packaging, background
 transfers, persistent resume or Watch UI. Existing bots do not publish workspace files

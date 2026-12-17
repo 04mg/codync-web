@@ -1,6 +1,7 @@
 //! `turn_finished`: how each agent turn ended, never its text or the error's.
 
 use super::{Event, capture};
+use crate::agent::bot::SegKind;
 use crate::hub::Hub;
 use crate::store::BotConfig;
 use serde::Serialize;
@@ -35,6 +36,24 @@ pub enum TurnSource {
     Watchdog,
 }
 
+/// Whether a turn requested or ran under Antigravity's Turbo launch flag (`turn_finished`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurboTurn {
+    Off,
+    /// The actual agent process for this turn carried `--dangerously-skip-permissions`.
+    Active,
+    /// The bot requested Turbo, but the turn started without the flag (ceiling downgrade) or failed to start.
+    Requested,
+}
+
+/// Outcome of an Antigravity Turbo launch or pre-turn enforcement check (`turbo_launch`).
+#[derive(Clone, Copy)]
+pub enum TurboLaunch<'a> {
+    Started,
+    Failed(&'a anyhow::Error),
+    Refused(&'static str),
+}
+
 /// A turn that ended, as its actor knows it (`turn_finished`).
 #[derive(Clone, Copy)]
 pub struct TurnEnd<'a> {
@@ -57,6 +76,7 @@ pub struct TurnEnd<'a> {
     /// The adapter's name (`agentInfo.name`): Codync's own for Claude Code and Codex (`codync-claude`,
     /// `codync-codex`), so their failures read apart from any other adapter's.
     pub adapter: Option<&'a str>,
+    pub turbo: TurboTurn,
 }
 
 /// `turn_finished`: the bot's agent, how the turn ended, why it failed, how long it ran, the ceiling a network
@@ -73,6 +93,7 @@ pub fn turn_finished(hub: &Hub, bot: &BotConfig, turn: TurnEnd<'_>) {
         reminders,
         refusal_mentions_limit,
         adapter,
+        turbo,
     } = turn;
     let failure = failure.map(failure_kind);
     let outcome = outcome_name(outcome, failure.map(|(kind, _)| kind));
@@ -107,6 +128,17 @@ pub fn turn_finished(hub: &Hub, bot: &BotConfig, turn: TurnEnd<'_>) {
     if let Some(adapter) = adapter {
         p["adapter"] = adapter.into();
     }
+    match turbo {
+        TurboTurn::Off => {}
+        TurboTurn::Active => {
+            p["turbo"] = true.into();
+            p["turbo_requested"] = true.into();
+        }
+        TurboTurn::Requested => {
+            p["turbo"] = false.into();
+            p["turbo_requested"] = true.into();
+        }
+    }
     if let Some((kind, rpc)) = failure {
         p["error"] = kind.into();
         if let Some(rpc) = rpc {
@@ -115,6 +147,24 @@ pub fn turn_finished(hub: &Hub, bot: &BotConfig, turn: TurnEnd<'_>) {
         }
     }
     capture(hub, Event::TurnFinished, p.as_object().cloned().unwrap_or_default());
+}
+
+/// `turbo_launch`: whether an Antigravity Turbo launch started after handshake, failed to start, or was refused
+/// before sending a prompt; never paths or raw errors.
+pub fn turbo_launch(hub: &Hub, outcome: TurboLaunch<'_>) {
+    let mut p = json!({"agent": "antigravity"});
+    match outcome {
+        TurboLaunch::Started => p["outcome"] = "started".into(),
+        TurboLaunch::Failed(error) => {
+            p["outcome"] = "failed".into();
+            p["error"] = failure_kind(error).0.into();
+        }
+        TurboLaunch::Refused(reason) => {
+            p["outcome"] = "refused".into();
+            p["reason"] = reason.into();
+        }
+    }
+    capture(hub, Event::TurboLaunch, p.as_object().cloned().unwrap_or_default());
 }
 
 /// A turn that failed only because the agent isn't installed or signed in on this computer is
@@ -129,18 +179,56 @@ fn outcome_name(outcome: TurnOutcome, error: Option<&str>) -> &'static str {
     }
 }
 
+/// `stop_forced`: the agent of a turn the user stopped ignored the cancel until the host stopped its process.
+/// `adapter`: as `turn_finished`'s, so Codync's own adapters read apart. What the turn was doing then: `tool`, the kind
+/// of a tool call still running (`execute`, `other`, ...); `streaming`, `text` or `thought` when it was writing one;
+/// `silent_secs`, how long the agent had sent nothing (long: it hung before the Stop).
+pub fn stop_forced(
+    hub: &Hub,
+    agent: &str,
+    adapter: Option<&str>,
+    tool: Option<&str>,
+    streaming: Option<SegKind>,
+    silent_secs: u64,
+) {
+    let streaming = streaming.map(SegKind::name);
+    capture(
+        hub,
+        Event::StopForced,
+        obj(
+            json!({"agent": agent, "adapter": adapter, "tool": tool, "streaming": streaming, "silent_secs": silent_secs}),
+        ),
+    );
+}
+
 /// `agent_fell_back`: a turn moved on from `agent` to the bot's next one, and why (never the error's text).
 /// `login_profile`: the step it left or the one taking over runs on a login profile (never which). `step`: whether
-/// the next step is another model on the same login or another login.
+/// the next step is another model on the same login or another login. `done_bytes`: the size of what the agent taking
+/// over hears the failed attempt did (`carry::so_far`, 0 when nothing), so a summary that grows unbounded again shows.
 pub fn agent_fell_back(
     hub: &Hub,
     agent: &str,
     login_profile: bool,
     reason: crate::agent::fallback::Reason,
     step: StepKind,
+    done_bytes: usize,
 ) {
-    let p = on_login_profile(json!({"agent": agent, "reason": reason, "step": step}), login_profile);
+    let p = json!({"agent": agent, "reason": reason, "step": step, "done_bytes": done_bytes});
+    let p = on_login_profile(p, login_profile);
     capture(hub, Event::AgentFellBack, p.as_object().cloned().unwrap_or_default());
+}
+
+/// Why [`fallback_missed`] couldn't move a turn on.
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Missed {
+    NoAttempt,
+    OwnTurnNoReason,
+}
+
+/// `fallback_missed`: a bot with fallbacks had a turn fail on `agent` that the chain couldn't take on.
+pub fn fallback_missed(hub: &Hub, agent: &str, cause: Missed) {
+    capture(hub, Event::FallbackMissed, obj(json!({"agent": agent, "cause": cause})));
 }
 
 /// `chat_model_picked`: the user picked `agent` in a bot chat's message box, while on a fallback or not; `on_command`:
@@ -299,13 +387,16 @@ pub fn handoff_carried(hub: &Hub, agent: &str, login_profile: bool, kind: Carrie
 pub enum Retired {
     /// Every session sat unused for its [`IdleStop`].
     Idle,
-    /// A routine run ended with no other session open.
+    /// A thread's turn (a routine's run among them) ended with no other session open.
     RoutineFinished,
-    /// A routine run ended and the agent couldn't close its session, which holds MCP servers (Cursor can't close one).
+    /// A thread's turn ended and the agent couldn't close its session, which holds MCP servers (Cursor can't close one).
     SessionNotClosed,
     /// The agent dropped Codync's MCP servers from a live session (OpenCode 2.x after an idle while, #508), so it
     /// started again and reopened the session with them.
     ServersLost,
+    /// A sandboxed plan thread's turn ended where its settings can only be put back afterwards (Landlock): the next turn
+    /// starts a new process, whose sandbox takes them as they are then.
+    SandboxTurnEnded,
 }
 
 /// What set how long an unused agent waits before it stops (`agent_retired`'s `timer`).
@@ -338,6 +429,32 @@ pub fn agent_retired(hub: &Hub, agent: &str, reason: Retired, idle: Option<IdleS
     capture(hub, Event::AgentRetired, p.as_object().cloned().unwrap_or_default());
 }
 
+/// `agent_idle_held`: a bot's idle `agent` kept running, with its sessions, for what it runs detached.
+pub fn agent_idle_held(hub: &Hub, agent: &str) {
+    capture(hub, Event::AgentIdleHeld, obj(json!({"agent": agent})));
+}
+
+/// How a bot's session in a two-bot conversation started: a fork of its own chat, or new and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationStart {
+    Fork,
+    /// The other side is a computer this one doesn't fully trust.
+    LimitedAccess,
+    /// The agent can't fork, or the chat is on a fallback agent.
+    Unsupported,
+    /// The bot's own chat has no session yet.
+    NoSource,
+    /// The agent refused the fork.
+    Failed,
+}
+
+/// `conversation_session_started`.
+pub fn conversation_session_started(hub: &Hub, agent: &str, start: ConversationStart) {
+    let p = json!({"agent": agent, "start": start});
+    capture(hub, Event::ConversationSessionStarted, p.as_object().cloned().unwrap_or_default());
+}
+
 /// `opencode_logins_imported`: the registry OpenCode standing in for an installed 1.x was told to import `auth.json`'s
 /// new logins again ([`Reimport`](codync_agent::opencode::Reimport)), or couldn't look
 /// ([`ReimportFailure`](codync_agent::opencode::ReimportFailure)).
@@ -346,18 +463,66 @@ pub fn opencode_logins_imported(hub: &Hub, outcome: impl Serialize) {
     capture(hub, Event::OpencodeLoginsImported, p.as_object().cloned().unwrap_or_default());
 }
 
+/// `agent_server_started`: which server an agent with a choice of two started on (`none`: nothing started), and why
+/// not its own CLI ([`LaunchTrail`](codync_agent::backends::LaunchTrail)); nothing for every other agent.
+pub fn agent_server_started(hub: &Hub, agent: &str, report: Option<codync_agent::backends::LaunchReport>) {
+    let Some(report) = report else { return };
+    let server = report.server.map_or("none", codync_agent::backends::Server::as_str);
+    let mut p = json!({"agent": agent, "server": server});
+    if let Some(fallback) = report.fallback {
+        p["fallback"] = fallback.as_str().into();
+    }
+    if report.server == Some(codync_agent::backends::Server::Registry)
+        && let Some(build) = codync_agent::backends::antigravity::registry_build()
+    {
+        p["registry_build"] = build.as_str().into();
+    }
+    capture(hub, Event::AgentServerStarted, p.as_object().cloned().unwrap_or_default());
+}
+
 /// `thread_phase_invalid`: a working task's thread was found in no phase (`found_by`: `idle`, `sweep`, `watchdog`).
 pub fn thread_phase_invalid(hub: &Hub, agent: &str, found_by: &str) {
     let p = json!({"agent": agent, "found_by": found_by});
     capture(hub, Event::ThreadPhaseInvalid, p.as_object().cloned().unwrap_or_default());
 }
 
-/// `context_compacted`: Codync started summarizing a bot's chat, at the end of a turn or while it rested, and at
-/// which of the user's thresholds.
-pub fn context_compacted(hub: &Hub, agent: &str, idle: bool, threshold: codync_mem::compaction::Threshold) {
+/// How Codync summarizes a bot's chat (`context_compacted`'s `how`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactBy {
+    /// The agent's own command: Claude's and Codex's `/compact`, the one another agent lists.
+    Command,
+    /// A new conversation from a handoff, as the agent lists no command for it.
+    Rollover,
+}
+
+/// `context_compacted`: Codync started summarizing a bot's chat, at the end of a turn or while it rested, at which of
+/// the user's thresholds, and how.
+pub fn context_compacted(
+    hub: &Hub,
+    agent: &str,
+    idle: bool,
+    threshold: codync_mem::compaction::Threshold,
+    how: CompactBy,
+) {
     let when = if idle { "idle" } else { "turn_end" };
-    let p = json!({"agent": agent, "when": when, "threshold": threshold.kind()});
+    let p = json!({"agent": agent, "when": when, "threshold": threshold.kind(), "how": how});
     capture(hub, Event::ContextCompacted, p.as_object().cloned().unwrap_or_default());
+}
+
+/// Why a compaction Codync ran with the agent's command came to nothing (`context_compaction_failed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionFailure {
+    /// The command's turn ended in an error.
+    TurnFailed,
+    /// The turn ended, but the agent neither reported a compaction nor its context use falling: counted as one anyway.
+    Unconfirmed,
+}
+
+pub fn context_compaction_failed(hub: &Hub, agent: &str, reason: CompactionFailure) {
+    let p = json!({"agent": agent, "reason": reason});
+    capture(hub, Event::ContextCompactionFailed, p.as_object().cloned().unwrap_or_default());
 }
 
 /// What became of a queued message the user had handled now (`message_steered`).
@@ -380,6 +545,33 @@ pub enum Steer {
 pub fn message_steered(hub: &Hub, agent: &str, how: Steer) {
     let p = json!({"agent": agent, "how": how});
     capture(hub, Event::MessageSteered, p.as_object().cloned().unwrap_or_default());
+}
+
+/// What came of the user's Edit on a queued message (`queued_message_recalled`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recall {
+    /// It came back to the message box.
+    Recalled,
+    /// The agent has it or is taking it.
+    TooLate,
+    /// It isn't there any more, or the bot didn't answer.
+    Failed,
+}
+
+/// `queued_message_recalled`: what came of it, how many files came back with it, whether it waited in a task's
+/// thread and what the user pressed (`via`), and whether a draft was already in the box (`draftMerged`). Never the
+/// text.
+pub fn queued_message_recalled(
+    hub: &Hub,
+    outcome: Recall,
+    files: usize,
+    thread: bool,
+    ask: crate::agent::bot::RecallAsk,
+) {
+    let p =
+        json!({"outcome": outcome, "files": files, "thread": thread, "via": ask.via, "draftMerged": ask.draft_merged});
+    capture(hub, Event::QueuedMessageRecalled, p.as_object().cloned().unwrap_or_default());
 }
 
 /// `skill_command_sent`: the user's message asked for skills by `/<id>`, at its start or later in the text (a
@@ -420,6 +612,10 @@ pub(super) fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_a
         };
         return (kind, None);
     }
+    // A routine run's or workflow step's session setup ran past its time limit.
+    if e.is::<crate::chat::work::SetupTimedOut>() {
+        return ("setup_timeout", None);
+    }
     // The same two tests that put a sign-in card in the chat (`invite_sign_in`, `fall_back`).
     if codync_agent::acp::needs_sign_in(e) || reason::of(e) == Some(Reason::SignedOut) {
         return ("sign_in", None);
@@ -432,6 +628,11 @@ pub(super) fn failure_kind(e: &anyhow::Error) -> (&'static str, Option<&codync_a
         // and a NotFound here is the host's own (a bot's missing folder).
         if cause.downcast_ref::<std::io::Error>().is_some() {
             return ("io", None);
+        }
+        // An HTTP request of the host's own failed while starting the agent: its download from the ACP registry, or
+        // Node.js's (#783).
+        if cause.downcast_ref::<reqwest::Error>().is_some() {
+            return ("download", None);
         }
     }
     ("other", None)
@@ -511,6 +712,9 @@ mod tests {
         let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "/Users/me/bin/agent");
         let spawn = Err::<(), _>(missing).context("starting `/Users/me/bin/agent`");
         assert_eq!(code(&spawn.expect_err("failed")), ("io", None));
+        let request = reqwest::Client::new().get("not a url").build().expect_err("not a url");
+        let download = Err::<(), _>(request).context("downloading agent.zip for an-agent");
+        assert_eq!(code(&download.expect_err("failed")), ("download", None));
         let rpc_error = |code, message: &str, kind: Option<&str>| {
             anyhow::Error::new(RpcError { code, message: message.into(), kind: kind.map(Into::into) })
         };
@@ -529,14 +733,17 @@ mod tests {
         use crate::agent::fallback::Reason;
         use crate::chat::calls::context::tests::hub;
         let hub = hub();
-        agent_fell_back(&hub, "claude", false, Reason::UsageLimit, StepKind::Model);
-        agent_fell_back(&hub, "codex", true, Reason::SignedOut, StepKind::Login);
+        agent_fell_back(&hub, "claude", false, Reason::UsageLimit, StepKind::Model, 0);
+        agent_fell_back(&hub, "codex", true, Reason::SignedOut, StepKind::Login, 120);
         let mut rx = hub.analytics.rx.locked().take().expect("nothing read it yet");
         let mut steps = Vec::new();
+        let mut done = Vec::new();
         while let Ok(super::super::Msg::Event(event)) = rx.try_recv() {
             steps.push(event["properties"]["step"].clone());
+            done.push(event["properties"]["done_bytes"].clone());
         }
         assert_eq!(steps, [json!("model"), json!("login")]);
+        assert_eq!(done, [json!(0), json!(120)]);
     }
 
     #[test]
@@ -558,6 +765,7 @@ mod tests {
             reminders: 0,
             refusal_mentions_limit: false,
             adapter: Some("codync-claude"),
+            turbo: TurboTurn::Off,
         };
         for cfg in [&own, &thread] {
             turn_finished(&hub, cfg, turn);
@@ -598,5 +806,67 @@ mod tests {
         assert_eq!(reason_of("fetch failed while loading the model list"), "network");
         assert_eq!(reason_of("No provider configured"), "provider");
         assert_eq!(reason_of("Internal error: /Users/me/project"), "unknown");
+    }
+
+    #[test]
+    fn turbo_launch_and_turn_finished_distinguish_requested_from_active() {
+        use crate::chat::calls::context::tests::{bot, hub};
+
+        let hub = hub();
+        let cfg = bot("b-turbo", "Turbo", "/tmp");
+        turbo_launch(&hub, TurboLaunch::Started);
+        turbo_launch(&hub, TurboLaunch::Failed(&anyhow::anyhow!("/Users/secret/agy crashed")));
+        turbo_launch(&hub, TurboLaunch::Refused("cli_unavailable"));
+
+        let base = TurnEnd {
+            outcome: TurnOutcome::Done,
+            stop_reason: "end_turn",
+            failure: None,
+            source: TurnSource::User,
+            work: "bot",
+            ms: 1000,
+            context_bytes: 0,
+            reminders: 0,
+            refusal_mentions_limit: false,
+            adapter: None,
+            turbo: TurboTurn::Active,
+        };
+        turn_finished(&hub, &cfg, base);
+        turn_finished(
+            &hub,
+            &cfg,
+            TurnEnd {
+                outcome: TurnOutcome::Failed,
+                stop_reason: "start_failed",
+                failure: Some(&anyhow::anyhow!("secret path")),
+                turbo: TurboTurn::Requested,
+                ..base
+            },
+        );
+        turn_finished(&hub, &cfg, TurnEnd { turbo: TurboTurn::Off, ..base });
+
+        let events = hub.analytics.take_events();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0]["event"], "turbo_launch");
+        assert_eq!(events[0]["properties"]["outcome"], "started");
+        assert_eq!(events[1]["properties"]["outcome"], "failed");
+        assert_eq!(events[1]["properties"]["error"], "other");
+        assert!(!events[1].to_string().contains("/Users/secret"));
+        assert_eq!(events[2]["properties"]["outcome"], "refused");
+        assert_eq!(events[2]["properties"]["reason"], "cli_unavailable");
+        assert_eq!(
+            (&events[3]["properties"]["turbo"], &events[3]["properties"]["turbo_requested"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            (
+                &events[4]["properties"]["turbo"],
+                &events[4]["properties"]["turbo_requested"],
+                &events[4]["properties"]["stop_reason"]
+            ),
+            (&json!(false), &json!(true), &json!("start_failed"))
+        );
+        assert!(events[5]["properties"].get("turbo").is_none());
+        assert!(events[5]["properties"].get("turbo_requested").is_none());
     }
 }

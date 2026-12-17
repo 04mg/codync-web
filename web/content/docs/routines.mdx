@@ -68,6 +68,10 @@ For one more look at something in a conversation you're already having ("check t
 
 A run posts in the bot's chat: a line with the routine's name, such as "Routine · Morning summary", then the bot's reply, which is the result. The run has its own thread (on the **Threads** tab, and in the bot's **Details** under **Threads** while it runs and **Recent** after). Tap the routine line to open the routine.
 
+Runs of one routine with nothing between them share one line with a count, such as "Routine · Morning summary (13)". A reply, your message, another routine, a failed run or a pause of over 65 minutes starts a new line, so an hourly routine's runs stay on one.
+
+To keep these lines out of your chats, turn off **Show routine runs** in Settings, under **Chat** (on the terminal UI: `Ctrl-K`, **Show routine runs**). It's on by default and only changes the device you set it on. With it off, a run's line and an automatic "Trying again" line no longer show, but the run's reply still does, and so does a failed run that needs you (with its retry button), "Created routine" and "Updated routine". Runs still happen, alert you and keep their threads; the routine's run history is in its details.
+
 - A successful run sends you a notification with its reply.
 - If there's nothing to report and the instruction allows silence, the run finishes without a message: a reply that is `(pass)`, or whose last line ends with `(pass)` right after a finished sentence ("Nothing new. (pass)"), is not posted. Anything the bot wrote before it stays in the run's steps.
 - A run that fails leaves a "Routine could not finish" line and notifies you.
@@ -79,7 +83,6 @@ The routine list also shows what each routine is doing, such as Queued, Running,
 
 - **Away from the chat.** A run is a [task](/docs/conversations#work) of the bot: a thread of the bot does it, so the chat stays free and you can keep writing to the bot while a routine runs. The thread's session is a new one each time and doesn't see your conversation with the bot: it knows the bot's instructions, its memory and the routine's own prompt, and what a routine carries from one run to the next is its [progress note](#progress-from-one-run-to-the-next). When the run ends, its session and the agent started for it stop.
 - **Its turn in the event box.** A run waits for a free thread like the bot's other tasks (**Threads at once** in the bot's **Settings**), so several routines of one bot can run side by side. In the bot's **Details** you can stop a run, drop one that waits, and try a failed one again. **Stop** in the chat doesn't stop a run.
-- **In the chat instead.** A bot with [computer use](/docs/computer-use) or **Manage the team** on runs its routines in its chat (a routine with a **Folder** still runs in a thread), one at a time, each in a fresh session that doesn't see your conversation; a message you send during a run waits until the run ends, and the run's steps are in **Full conversation**.
 - **No backlog.** Runs that came due while the host couldn't run them don't pile up. The routine runs once, then keeps its schedule.
 - **Approvals.** A run follows the bot's **Permissions**: what needs your approval waits for you on a card in the chat, within its timeout.
 
@@ -140,3 +143,5 @@ While a scheduled routine is on, Codync keeps the computer from going to sleep w
 ## Routines and other bots
 
 A bot works only with its own routines. A bot that [manages the team](/docs/teamwork) can create or replace other bots' routines, but each bot runs its own: to test a teammate's routine, the manager asks that bot to run it, and the result appears in that bot's chat.
+
+A run can also ask another bot for something. The answer comes back to the run, which goes on with it and writes its result from it. If the run already finished, the answer opens it again and what it does then shows in the bot's chat. Waiting counts toward the run's time limit. An answer from another computer you set to **Ask** or **Auto** goes to the bot's chat instead, where it's held to that level, and the run is told so.

@@ -1,5 +1,3 @@
-import { isBelow } from './compat.ts'
-
 /** One pane of the panel beside a conversation: the views open as its tabs, and the one it shows (null: its chooser). */
 export interface PanelPane {
   tabs: string[]
@@ -21,10 +19,6 @@ export const PANEL_VIEWS = [
 ] as const
 
 export type PanelView = (typeof PANEL_VIEWS)[number]['id']
-
-/** The first host with a terminal in the bot's folder (`botTerminal`). */
-export const TERMINAL_HOST = '2.52.0'
-export const hasTerminal = (hostVersion: string | undefined) => !!hostVersion && !isBelow(hostVersion, TERMINAL_HOST)
 
 /** The views a pane opens a new tab of each time one is picked (several web pages, several shells): `<view>:<id>`. */
 export const MULTI_VIEWS = ['browser', 'terminal'] as const satisfies readonly PanelView[]
@@ -49,6 +43,16 @@ export function multiTabs(tabs: readonly string[]): { id: string; view: MultiVie
 export type ThreadTab = `thread:${string}`
 export const threadTab = (taskId: string): ThreadTab => `thread:${taskId}`
 export const isThreadTab = (tab: string) => tab.startsWith('thread:')
+
+/** The tab of a plan thread's plan, opened beside that thread's tab by its `v<n>` button or a `Plan saved` row. */
+export type PlanTab = `plan:${string}`
+export const planTab = (taskId: string): PlanTab => `plan:${taskId}`
+export const isPlanTab = (tab: string) => tab.startsWith('plan:')
+
+/** The tab of a conversation between the panel's bot and another, opened from its row in the chat. */
+export type ConversationTab = `conversation:${string}`
+export const conversationTab = (id: string): ConversationTab => `conversation:${id}`
+export const isConversationTab = (tab: string) => tab.startsWith('conversation:')
 
 /** A new panel: one pane on its chooser, where every view opens from. */
 export const DEFAULT_PANEL: PanelLayout = [{ tabs: [], shown: null }]
@@ -86,14 +90,14 @@ export function toggleSplit(layout: PanelLayout): PanelLayout {
 }
 
 /** The layout as stored, made safe to draw: one or two panes, each tab once and only those it `keeps` (a view this
- * computer has no page for, a thread that is gone or another bot's are left out; a multi view's tab is kept with its
+ * computer has no page for, a thread or plan that is gone or another bot's are left out; a multi view's tab is kept with its
  * view, and the bare view is no tab), a pane showing one of its own tabs or its chooser. A pane whose thread was left
  * out shows its first tab instead. */
 export function panelLayout(raw: unknown, keeps: (tab: string) => boolean): PanelLayout {
   const seen = new Set<string>()
   const panes = (Array.isArray(raw) ? raw : []).slice(0, 2).map((pane: Partial<PanelPane> | null): PanelPane => {
     const tabs = (Array.isArray(pane?.tabs) ? pane.tabs : []).filter((t) => typeof t === 'string' && !isMultiView(t) && keeps(multiView(t) ?? t) && !seen.has(t) && !!seen.add(t))
-    const gone = typeof pane?.shown === 'string' && isThreadTab(pane.shown)
+    const gone = typeof pane?.shown === 'string' && (isThreadTab(pane.shown) || isPlanTab(pane.shown) || isConversationTab(pane.shown))
     return { tabs, shown: tabs.find((t) => t === pane?.shown) ?? (gone ? (tabs[0] ?? null) : null) }
   })
   return panes.length ? panes : panelLayout(DEFAULT_PANEL, keeps)

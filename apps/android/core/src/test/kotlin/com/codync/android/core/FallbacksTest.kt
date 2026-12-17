@@ -56,11 +56,25 @@ class FallbacksTest {
         assertEquals("Claude Code has recovered; your next message goes back to it", line(HeadRest(2000, "usageLimit"), back = true))
     }
 
+    @Test fun `the status row says in short why the head rests, with its model when the step is on its login`() {
+        val clock = { _: Long -> "3:00 PM" }
+        fun short(rest: HeadRest?, back: Boolean = false, on: Login = Login("codex"), headModel: String? = null) =
+            fallbackShort(on, Login("claude"), headModel, rest, back, "Default", clock)
+        assertEquals(FallbackShort(null, "Usage limit", FallbackPhrase("Resets {time}", mapOf("time" to "3:00 PM"))), short(HeadRest(2000, "usageLimit")))
+        assertEquals("only a usage limit says a time", FallbackShort(null, "Signed out", null), short(HeadRest(2000, "signedOut")))
+        assertEquals(FallbackShort(null, "Can't answer", null), short(null))
+        assertEquals("Recovered", short(null, back = true).reason)
+        assertEquals("opus", short(null, on = Login("claude"), headModel = "opus").model)
+        assertEquals("Default", short(null, on = Login("claude"), headModel = "default").model)
+    }
+
     @Test fun `every status line and note a fallback shows has its phrase in the catalog`() {
         val catalog = Json.parseToJsonElement(java.io.File("../../ios/Kit/Sources/CodyncKit/Resources/Languages/zh-Hant.json").readText()).jsonObject
         val keys = listOf(HeadRest(1, "usageLimit"), null).map { fallbackStatusPhrase("a", "b", it, false, { "" }).key } +
             fallbackStatusPhrase("a", "b", null, true, { "" }).key + Resting().seatLine("").key +
-            ModelFallbackNotice("claude", "Fable", "Opus", null).phrase.key
+            ModelFallbackNotice("claude", "Fable", "Opus", null).phrase.key +
+            listOf("usageLimit", "outOfCredits", "rateLimited", "overloaded", "signedOut", "notStarting", "other").map { Resting(reason = it).reasonName } +
+            "Your next message goes back to it" + "Recovered" + "Switch back"
         for (key in keys) assertTrue(key, key in catalog)
     }
 
@@ -96,30 +110,22 @@ class FallbacksTest {
         assertTrue(listOf(claude, onCodex).mixesAgents())
     }
 
-    @Test fun `fallbacks move one place within the list, never past either end`() {
-        val list = listOf(Fallback("codex"), Fallback("gemini"), Fallback("opencode"))
-        assertEquals(listOf("gemini", "codex", "opencode"), list.moved(1, -1).map { it.backend })
-        assertEquals(listOf("codex", "opencode", "gemini"), list.moved(1, 1).map { it.backend })
-        assertSame(list, list.moved(0, -1))
-        assertSame(list, list.moved(2, 1))
-    }
-
     @Test fun `the draft sends the whole list, leaves it out for an older host, and drops a fallback that becomes the bot's agent`() {
         val draft = BotDraft.from(Bot("b", "Scout", backend = "claude", fallbacks = listOf(Fallback("codex"), Fallback("gemini")), selfFallbacks = true))
-        val sent = draft.body().getValue("fallbacks").jsonArray.map { it.jsonObject }
+        val sent = draft.body(null).getValue("fallbacks").jsonArray.map { it.jsonObject }
         assertEquals(listOf("codex", "gemini"), sent.map { it["backend"]?.jsonPrimitive?.content })
         assertEquals(JsonObject(emptyMap()), sent.first()["modelOptions"])
-        assertEquals(JsonPrimitive(true), draft.body()["selfFallbacks"])
+        assertEquals(JsonPrimitive(true), draft.body(null)["selfFallbacks"])
         assertEquals(listOf("gemini"), draft.withAgent(Login("codex")).fallbacks?.map { it.backend })
         assertEquals("codex", draft.withAgent(Login("codex")).backend)
         // A custom command a bot set goes back as it came.
         val custom = draft.copy(fallbacks = listOf(Fallback("custom", command = "my-agent --acp")))
-        assertEquals("my-agent --acp", custom.body().getValue("fallbacks").jsonArray.single().jsonObject["command"]?.jsonPrimitive?.content)
+        assertEquals("my-agent --acp", custom.body(null).getValue("fallbacks").jsonArray.single().jsonObject["command"]?.jsonPrimitive?.content)
         assertFalse(WireJson.parseToJsonElement(draft.template()).jsonObject.keys.any { it in setOf("fallbacks", "selfFallbacks") })
 
         val old = BotDraft.from(Bot("b", "Scout", backend = "claude"))
-        assertFalse("fallbacks" in old.body() || "selfFallbacks" in old.body())
-        assertFalse("nor Thread settings", "threadAgent" in old.body() || "threadFallbacks" in old.body())
+        assertFalse("fallbacks" in old.body(null) || "selfFallbacks" in old.body(null))
+        assertFalse("nor Thread settings", "threadAgent" in old.body(null) || "threadFallbacks" in old.body(null))
         assertNull(old.withAgent(Login("codex")).fallbacks)
     }
 
@@ -127,12 +133,12 @@ class FallbacksTest {
         val codex = Fallback("codex")
         val draft = BotDraft.from(HostClient.decode(Json.parseToJsonElement("""{"id":"b","name":"Scout","backend":"claude","model":"opus",
             "fallbacks":[{"backend":"codex"}],"threadAgent":null,"threadFallbacks":[]}""").jsonObject))
-        assertEquals("a host with Thread settings: off is sent as null", JsonNull, draft.body()["threadAgent"])
-        assertEquals(JsonArray(emptyList()), draft.body()["threadFallbacks"])
-        val on = draft.withThreadSettings(true, emptyList())
+        assertEquals("a host with Thread settings: off is sent as null", JsonNull, draft.body(null)["threadAgent"])
+        assertEquals(JsonArray(emptyList()), draft.body(null)["threadFallbacks"])
+        val on = draft.withThreadSettings(true, emptyList(), options = false)
         assertEquals(Fallback("claude", model = "opus"), on.threadAgent)
         assertEquals(listOf(codex), on.threadFallbacks)
-        assertEquals("claude", on.body()["threadAgent"]?.jsonObject?.get("backend")?.jsonPrimitive?.content)
+        assertEquals("claude", on.body(null)["threadAgent"]?.jsonObject?.get("backend")?.jsonPrimitive?.content)
         assertFalse("a template names no agent of this computer's",
             WireJson.parseToJsonElement(on.template()).jsonObject.keys.any { it in setOf("threadAgent", "threadFallbacks") })
         val moved = on.copy(threadFallbacks = listOf(codex, Fallback("codex", loginProfile = "c1"))).withThreadAgent(Login("codex"))
@@ -140,12 +146,30 @@ class FallbacksTest {
         assertEquals(listOf(Login("codex", "c1")), moved.threadFallbacks?.map { it.login })
         assertSame(moved, moved.withThreadAgent(Login("codex")))
         assertEquals("the chat's chain is its own", listOf(codex), moved.fallbacks)
-        val off = moved.withThreadSettings(false, emptyList())
+        val off = moved.withThreadSettings(false, emptyList(), options = false)
         assertNull(off.threadAgent)
         assertEquals(emptyList<Fallback>(), off.threadFallbacks)
         val missing = WireJson.decodeFromString<AgentBackend>("""{"id":"qwen","name":"Qwen"}""")
         val gemini = WireJson.decodeFromString<AgentBackend>("""{"id":"gemini","name":"Gemini","available":true}""")
-        assertEquals("the picker has no custom command", Fallback("gemini"), draft.copy(backend = "custom").withThreadSettings(true, listOf(missing, gemini)).threadAgent)
+        assertEquals("the picker has no custom command", Fallback("gemini"), draft.copy(backend = "custom").withThreadSettings(true, listOf(missing, gemini), options = false).threadAgent)
+    }
+
+    @Test fun `Thread settings copy the chat's permissions, Fast mode and summarizing, and each left alone follows the chat's`() {
+        val draft = BotDraft.from(HostClient.decode(Json.parseToJsonElement("""{"id":"b","name":"Scout","backend":"claude","mode":"plan",
+            "fastMode":true,"compaction":"early","threadAgent":null,"threadFallbacks":[]}""").jsonObject))
+        assertFalse("off: nothing of the threads' is sent", listOf("threadMode", "threadFastMode", "threadCompaction").any { it in draft.body(null) })
+        val on = draft.withThreadSettings(true, emptyList(), options = true)
+        assertEquals(Triple("plan", true, Compaction.Early), Triple(on.threadMode, on.threadFastMode, on.threadCompaction))
+        assertEquals(JsonPrimitive("early"), on.body(null)["threadCompaction"])
+        assertFalse("a template names none", WireJson.parseToJsonElement(on.template()).jsonObject.keys.any { it.startsWith("thread") })
+        val other = draft.copy(backend = "custom").withThreadSettings(true, listOf(WireJson.decodeFromString<AgentBackend>("""{"id":"codex","name":"Codex","available":true}""")), options = true)
+        assertEquals("another agent starts without Fast mode", false, other.threadFastMode)
+        assertNull("an older host gets none", draft.withThreadSettings(true, emptyList(), options = false).threadMode)
+        val unset = on.copy(threadMode = null, threadFastMode = null, threadCompaction = null)
+        assertEquals(Triple("plan", true, Compaction.Early), Triple(unset.threadModeShown, unset.threadFastShown, unset.threadCompactionShown))
+        assertFalse("the chat's Fast mode stays on its agent", unset.withThreadAgent(Login("codex")).threadFastShown)
+        val off = on.withThreadSettings(false, emptyList(), options = true)
+        assertNull(off.threadMode ?: off.threadFastMode ?: off.threadCompaction)
     }
 
     @Test fun `a step runs on a login profile, and rests and the step in use match by login`() {
@@ -158,7 +182,7 @@ class FallbacksTest {
         assertNotNull(bot.restOf(bot.login, now = 1000))
         assertNull("another login of the same agent isn't resting", bot.restOf(Login("claude"), now = 1000))
         val draft = BotDraft.from(bot)
-        val sent = draft.body().getValue("fallbacks").jsonArray.map { it.jsonObject["loginProfile"] }
+        val sent = draft.body(null).getValue("fallbacks").jsonArray.map { it.jsonObject["loginProfile"] }
         assertEquals(listOf(JsonPrimitive("a2"), JsonNull, JsonNull), sent)
     }
 

@@ -4,9 +4,9 @@
 before doing it, away from the chat and from other threads, that keeps the plan and the thinking, and turns into
 work when the plan is ready ("plan thread 會開啟一個真實的 thread ui", "唯讀的指令可以放行", "唯一只能寫計劃").
 
-Code: `host/src/chat/work/plan/` (`mod.rs` opening and rows, `tools.rs`, `start.rs`, `gate.rs`, `classify.rs`,
-`copy.rs`, `prompts.rs`), `host/src/store/plans.rs`, `codync_agent::readonly` (`host/crates/agent/src/readonly.rs`),
-`Ceiling::ReadOnly` (`crates/agent/src/modes.rs`); e2e in `host/tests/work_e2e.rs` (`PLAN_TOPIC`).
+Code: `host/src/chat/work/plan/` (`mod.rs` opening, availability and rows, `tools.rs`, `start.rs`, `copy.rs`,
+`prompts.rs`), `host/src/store/plans.rs`, `host/src/sandbox/` (the OS sandbox and where plan mode is unavailable);
+e2e in `host/tests/work_e2e.rs` (`PLAN_TOPIC`, `sandboxed_host`).
 
 Sources of truth this builds on (read them first; this page only says what changes):
 [work: tasks and threads](../features/work.md) (the box, the dispatcher and seats, [other sources](../features/work.md#other-sources),
@@ -19,12 +19,12 @@ Sources of truth this builds on (read them first; this page only says what chang
 
 ## Decided by the owner
 
-1. Codync's own plan mode, for every agent: not Claude Code's or Codex's plan mode as the feature. **Every agent
-   can plan** (「agent 全部都支援」): one that can't be held read only works on a throwaway copy of the folder
-   ([what each agent gets](#what-each-agent-gets)).
+1. Codync's own plan mode: not Claude Code's or Codex's plan mode as the feature. Every agent can plan
+   (「agent 全部都支援」) where the OS sandbox holds it; since 2026-12-14 nowhere else: no gate, no fallback, and
+   plan mode is shown unavailable with why ([read-only enforcement](#read-only-enforcement)).
 2. `/side` stays as it is (one answer, a notice in the chat). A plan thread is a real thread with the thread page.
-3. Read-only in layers: the agent's own read-only mode and config where it has them, and the host gating what the
-   plan thread's agent asks to do (edits, deletes and moves denied; only read-only commands run). It fails closed.
+3. Read only by the OS sandbox, which fails closed. (At first in layers: the agent's own read-only mode and config,
+   and the host gating its requests; removed 2026-12-14, as Codync must not answer an agent's requests for it.)
 4. The plan is not a file the agent writes: a `save_plan` tool on the `chat` MCP server keeps it in the host, and the
    thread page shows the latest one. Only plan threads have the tool. The plan is free Markdown.
 5. The user opens one (`/plan <topic>` in the bot's chat, or the + menu that fills it in). The bot
@@ -39,6 +39,9 @@ Sources of truth this builds on (read them first; this page only says what chang
 9. Plan threads take no seat, list in a section of their own, and can be gone back to at any time. They are kept like
    threads (30 days after they last ended), and kept while a working thread started from them still exists.
 10. A command outside the read-only list is denied with no card. Web fetches are allowed. Memory is read only.
+11. Browsing works (2026-12-07, 「plan thread 好像開啟不了 ego browser 這些 browser use tools」): ego-browser's guide and
+    its browser scripts run once [the script check](#browser-scripts) passes them, and the `computer` server is given
+    (when the bot's `computer` is on) with only the tools that look.
 
 ## What the research found
 
@@ -80,7 +83,7 @@ Two traps the research turned up:
   started from the chat). The terminal has no new-thread page; `/plan` is its way in.
 - **The lead bot asks**: when it judges a piece of work needs a plan first, `open_plan` posts a card in its chat
   (**Open plan thread** / **Not now**). Only the yes opens the plan thread, with the same `Planning · <title>` notice;
-  Not now ends the card and nothing opens. Only the lead bot lists the tool.
+  Not now ends the card and nothing opens. The card alerts as one that needs the user. Only the lead bot lists the tool.
 
 A plan thread opened from the chat starts with the chat's last messages (the `/side` snapshot, and the message a
 `/plan` replies to), shown in the thread as one folded **From the chat** block (the first user message's
@@ -95,10 +98,14 @@ The thread page as it is, with:
   Markdown (iPhone `.codyncSheet`, Android sheet, a tab of the desktop's side panel, an overlay on the terminal's
   `P`), with the earlier versions in a version menu. Each save also leaves one compact row in the thread,
   `Plan saved · v3 · <title>`, which opens that version.
-- **A read-only line** under the title: `Planning · read only`; a tap says what holds it (its agent's read-only mode
-  and Codync's check, Codync's check alone, or a throwaway copy of the folder).
+- **A read-only line** under the title: `Planning · read only`; a tap says the OS sandbox holds it (and, on a copy,
+  which folder it plans for), only where the row says `hold: "sandbox"`. From a host before 2.64.0, which also held
+  plans by `mode`, `gate` or `copy` or named no hold, the line stands alone and claims no sandbox.
 - **Cards stay in the plan thread.** Its choice cards (`request_decision`, the start card) are entries of the plan
   thread's own transcript, never posted in the bot's chat (`BotConfig::cards_in_chat` is false for a plan thread). A
+  card is drawn after the other entries of the turn that posted it (the agent may go on after `request_decision`),
+  so the card to answer is at the bottom, by the message box: every client's thread transcript builder does it
+  (`cardsLast`; the TUI sorts by the turn's end). A
   typed message in the thread answers or ends the open one. The plan thread raises no permission cards at all: the
   host answers every request itself.
 - **Its links**: once work started from it, a `Working · <title>` line per working thread, which opens it. The working
@@ -131,7 +138,7 @@ the card's press (`respondDecision`, or the option typed) and `/start`, both the
 
 - **`Task::kind`**: `work` (default, every stored task) or `plan`. A plan is a task of the bot's box, always
   `Source::User` (also one the bot asked for: the user's yes opened it); its thread bot carries `BotConfig::plan`, which
-  every actor-side check reads (`ChatOf::of_config`, the mode, the gate, the session's servers).
+  every actor-side check reads (`ChatOf::of_config`, the sandbox, the session's servers).
 - **The plan itself**: table `plans (thread, version, title, text, saved_at)`, one row per save, keyed by the plan
   thread's bot id; deleted with it (`delete_bot`). Text at most 64 KB. `title` is the `title` argument, else the first
   heading.
@@ -139,7 +146,9 @@ the card's press (`respondDecision`, or the option typed) and `/start`, both the
 - **Snapshot**: kept on the plan task as `context`, given in the thread's instructions every session, so a session that
   starts over is told it again.
 - **Copy**: `copy_of` holds the user's folder when the agent works on a copy (`setup.cwd` is the copy).
-- **Start card**: `start_card` holds the open card's entry id.
+- **Start card**: `start_card` holds the last start card's entry id. Whether it is still open is read from the card
+  itself (`plan::open_start_card`): a host restart expires the card without the plan hearing of it
+  (`plan_work_answered` `restart`), and the plan then reads open, not Needs you, and may propose again.
 
 ### Seats, dispatch and status
 
@@ -148,7 +157,12 @@ the card's press (`respondDecision`, or the option typed) and `/start`, both the
   the user started.
 - At most **3 plan threads working at once per bot** (`PLAN_LIMIT`): a further one the user opens waits
   (`plan::held` in `dispatch::standings`), and `open_plan` past it is refused.
-- Its status is the task's as today, with `needsYou` while its start card is open. It never reports to the bot's chat
+- Its status is the task's as today, with `needsYou` while its start card or a `request_decision` card is open (`tasks::asks_user` counts a plan resting between turns). **It stays open until work starts
+  from it**: a turn that ends with no working thread started from it (`started` empty) ends as `done` in the box but
+  the plan is open (`plan::is_open`): it lists with the live tasks (`tasks::shown`), never leaves the box by age
+  (`age`), and its row carries `planOpen: true`, so every client keeps it in the upper Threads block with a
+  `Planning` line, never under Recent or Done. Once work started from it, or it failed or was stopped, it ends like
+  any thread. It never reports to the bot's chat
   (`work::mark` is none for it).
 - It never gets a worktree (`place: here`, forced): the working thread gets the bot's worktree choice.
 - Kept like threads (`threadKeepDays`); the archive's cleanup skips a plan while a task it started still exists, and
@@ -168,8 +182,10 @@ refuses the rest, so anything added later is refused until listed.
 | everything else of `chat` | Refused: "isn't available in a plan thread: it reads and plans" | as today |
 | `open_plan {title, brief, folder?}` → `{asked}` | Not listed | The lead bot's own chat only (`--lead`); refused under a ceiling and past `PLAN_LIMIT` |
 
-`memory`: reads only; `edit_memory` is refused in a plan thread. `routines`, `team`, `manage`, `computer`, workflows,
-connectors and project MCP servers aren't given to a plan thread's session.
+`memory`: reads only; `edit_memory` is refused in a plan thread. `computer` (when the bot's `computer` is on) lists only
+the tools that look (`list_apps`, `list_windows`, `get_window_state`, `get_desktop_state`, `zoom`; on a Linux helper
+`screenshot`, `ui_tree`): `computerTools` filters them for a plan bot and `screen::computer` refuses it the rest.
+`routines`, `team`, `manage`, workflows, connectors and project MCP servers aren't given to a plan thread's session.
 
 The plan thread is told (`plan::instructions`, in place of a thread's user line): it plans and doesn't do; the folder
 is read only and commands that change anything are refused; the plan lives only in `save_plan` (never a file); save
@@ -178,87 +194,53 @@ thread is told the plan alone, so it must stand on its own.
 
 ### Read-only enforcement
 
-Every layer follows from `BotConfig::plan`, never from the bot's mode, so the bot's approvals never loosen a plan
-thread.
+**The OS sandbox alone holds a plan thread** (the owner's call, 2026-12-14: plan mode only where a working sandbox
+exists, no fallback; and Codync never answers an agent's requests for it). Its agent runs under `PlanReadOnly`
+([codync-sandbox](codync-sandbox.md)): macOS Seatbelt; Windows MXC, with the host in the signed-in session; Linux bubblewrap, else Landlock from ABI 3 (Linux 6.2, which
+stops read-only files being truncated; stock Ubuntu 24.04 refuses bubblewrap, so Landlock is its sandbox). The kernel
+refuses every write outside temp folders and the agent's own state. It follows from `BotConfig::plan`, never from the
+bot's mode, so the bot's approvals never loosen it.
 
-**1. The agent's config at session start** (`codync_agent::readonly`):
+Inside it the agent starts and works as its bot's does, in the bot's mode (never its read-only or `plan` mode; a bot
+in Antigravity's Turbo plans in its Default stand-in, as the launch flag is never given to a plan thread:
+`turbo_process_allowed`), and its permission requests reach the user as any thread's do. A request from its work
+outside a turn (a background subagent) is cancelled, as a thread's is where the bot's mode would ask.
 
-- Claude Code: the session's `_meta.settings` add `permissions.deny` for `Edit`, `Write`, `MultiEdit`, `NotebookEdit`
-  (the tools disappear) and `permissions.ask` for `Bash`, so every command, the user's allowed ones too, comes to the
-  gate (tested: an `ask` rule beats an `allow` from the same settings).
-- Codex: `CODEX_CONFIG` sets `sandbox_mode = "read-only"`: its sandbox stops writes at the OS level.
-- OpenCode: `OPENCODE_CONFIG_CONTENT` sets `permission: {edit: deny, bash: ask, webfetch: ask}`, so every command asks.
+**Where plan mode is unavailable** (`sandbox::unavailable_for`, `sandbox::Why`, checked in this order):
 
-**2. The agent's read-only mode** (`Modes::under(None, Ceiling::ReadOnly)`, rank 0; else the agent's ask mode): set
-before every turn (`sync_plan_mode`). A `current_mode_update` that leaves it mid-turn is noted, counted as
-`plan_mode_restored`, and set back at the next permission request or turn. Claude's ExitPlanMode is a `switch_mode`
-permission request, which the gate denies.
-
-**3. Codync's gate** (`plan::gate`) answers every permission request from a plan thread's session, with no card:
-
-| Request | Answer |
+| `reason` | When |
 | --- | --- |
-| kind `read`, `search`, `think`, `fetch` | allow once |
-| kind `execute` with a command the classifier passes | allow once |
-| kind `execute` with any other command, or no command text | deny |
-| Codync's own `chat`/`memory` tools a plan thread may use | allow once (the server itself refuses the rest) |
-| kind `edit`, `delete`, `move`, `switch_mode`, `other`, none, an MCP tool of the user's own | deny |
-| outside a turn (a background subagent) | deny |
+| `agent` | The agent runs its tools outside its own process tree, in a shared daemon, hub or IDE the sandbox can't hold (`footprint::sandbox_gap`: Hermes, Cline, Devin, Amp, Junie, Cortex Code) |
+| `computer` | The sandbox can't run here (`sandbox::support`): Windows with the host outside the signed-in session (a service, SSH), Linux with neither bubblewrap nor Landlock 3, a home folder inside a temporary folder, `CODYNC_SANDBOX=off` |
+| `temp_folder` | The folder is inside a temporary folder and the sandbox can't hide the original from a copy (Linux Landlock, Windows MXC); a plan thread already on a copy is judged the same way, and one working in the temporary folder itself (opened in place by an older host) gets no turn on any computer, since the sandbox leaves temporary folders writable (`sandbox::Start::InPlace`, checked again as the agent starts) |
+| `agent_folder` | The folder is inside one the agent writes (its `CODEX_HOME`, say, read from its saved launch variables: `footprint::FOLDER_VARS`) |
+| `data_folder` | Windows: the folder is inside Codync's data folder (a bot's own folder), which MXC hides, so PowerShell can't work in it |
 
-Deny picks the agent's `reject_once` option (else `reject_always`, else `cancelled`). The command is read from
-`rawInput.command`, or Antigravity's `rawInput.CommandLine`.
+The host checks it when a plan thread opens (`plan_open_refused` `reason: unavailable`), before each of its turns
+(an agent switched to, a thread from another computer, a sandbox gone: the turn doesn't start), when its agent is
+switched (the model panel refuses it) and for its fallbacks (only agents it holds there are kept). Each refusal is
+counted as `plan_unavailable` and the user reads `Plan mode isn't available here: <why>.` A bot's own chat carries
+`planUnavailable: {reason, text}` for its agent in the folder a `/plan` opens in, so every client shows **Plan** as
+unavailable with that text before the user picks it.
 
-**4. A throwaway copy** for an agent nothing above can hold (`Hold::Copy`): the plan thread's folder is a copy of the
-user's (`plan::copy`, under the cache folder's `codync-plan-copies`, or `CODYNC_PLAN_COPIES`, which test hosts point
-into their own folder): a git folder with commits gets a clone of its
-own (`--shared`, its remote removed, so its refs, stash and config aren't the user's) checked out at `git stash create`
-(its uncommitted tracked changes included, untracked files not), any other folder a
-plain copy without `node_modules`, `target`, `build`, `.build` (at most 20,000 files and 500 MB). The agent is told
-the folder is a copy and names the user's. The working thread runs in the user's folder. The copy is removed with the
-plan. Its git commands drop inherited `GIT_*` variables (`git::blocking_command`), as every host git call does.
-
-**The command classifier** (`plan::classify::readonly_command`, pure, unit-tested; fails closed): shell words, a pipe
-only when every stage passes; refused: `;`, `&`, `&&`, `||`, newlines, redirection, substitution (`$(`, backticks),
-subshells, any word that names `.codync` or may once the shell expands it (a glob in a hidden part, `~/.cod*`, or a
-brace, `~/{.cod,}ync`), and a recursive `rg`, `find`, `fd`, `tree`, `du`, `grep -r` or `ls -R` over the home folder or
-one above it (`~`, `/Users`, `/`), which would reach the data folder unnamed. An agent held in place (`mode`, `gate`)
-can't open a plan in a folder inside the data folder: the gate would deny its own files. Allowed commands and their
-refused flags:
-
-| Command | Allowed | Refused flags / subcommands |
-| --- | --- | --- |
-| `git` | `log`, `show`, `diff`, `status`, `blame`, `grep`, `ls-files`, `ls-tree`, `rev-parse`, `describe`, `shortlog`, `cat-file`, `branch` (listing flags only), `tag` (`-l`/`--list` only), `remote` (`-v` only), `reflog` (no subcommand) | `-c`, `-C`, `--output`, `--ext-diff`, `--textconv`, `--filters`, `--exec`; every other subcommand |
-| `rg` | any search | `--pre`, `--pre-glob`, `--search-zip`, `--hostname-bin` |
-| `grep`, `egrep`, `fgrep`, `ls`, `pwd`, `cat`, `head`, `wc`, `stat`, `du`, `df`, `which`, `type`, `realpath`, `basename`, `dirname`, `cut`, `tr`, `diff`, `cmp`, `jq`, `echo` | as typed | none |
-| `sort`, `tree`, `file`, `uniq` | as typed | `sort -o`, `tree -o`, `tree -R`, `file -C`, `uniq` with an output file (`uniq - out` too) |
-| `tail` | as typed | `-f`, `-F` |
-| `find` | as typed | `-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint`, `-fprint0`, `-fprintf`, `-fls` |
-| `fd` | as typed | `-x`, `-X`, `--exec`, `--exec-batch` |
-
-The `git` row refuses only flags written out: a textconv driver, external diff or filter from the user's own git
-config still runs on a plain `git show`, `diff`, `log -p` or `blame` (the host doesn't add `--no-textconv` /
-`--no-ext-diff`).
-
-Not on the list on purpose: `sed`, `awk`, `xargs`, interpreters, package managers, build and test tools, `curl`,
-`wget`, `gh`, `make`. A plan that needs a test run says so; the working thread runs it.
+**A project inside a temporary folder** plans on a throwaway copy, held by the sandbox with the user's folder hidden
+from the agent (`plan::copied_from`): `plan::copy`, under the cache folder's `codync-plan-copies`, or
+`CODYNC_PLAN_COPIES`, which test hosts point into their own folder. A git folder with commits gets a clone of its own
+(`--no-hardlinks`, its remote removed, so its refs, stash, config and objects aren't the user's; refused past 500 MB of
+objects) checked out at `git stash create` (its uncommitted tracked changes included, untracked files not; run on a
+copy of the user's index that keeps its time, so another git command holding `index.lock` there, such as the bot's
+folder being saved, doesn't stop it), any other folder a plain copy without `node_modules`, `target`, `build`,
+`.build` (at most 20,000 files and 500 MB). The agent is told the folder is a copy and names the user's. The working
+thread runs in the user's folder. The copy is removed with the plan. A copy that can't be made refuses the plan thread
+(`plan_open_refused` `reason: copy`). Its git commands drop inherited `GIT_*` variables (`git::blocking_command`), as
+every host git call does.
 
 ### What each agent gets
 
-`codync_agent::readonly::hold` (wire `hold`), from a spike on 2026-12-05 against the real agents:
-
-| Agent | Hold | What holds it | What the spike found |
-| --- | --- | --- | --- |
-| Claude Code (adapter 0.114.0) | `mode` | `plan` mode + deny/ask settings + gate | Plan mode stops writes, but runs `ls`, `git status` and allow-listed commands without asking; `ask: ["Bash"]` makes every command ask; ExitPlanMode asks as `switch_mode`; refusing it ends the turn as `cancelled` |
-| Codex | `mode` | `read-only` mode + `sandbox_mode = "read-only"` + gate | `codex sandbox` with read-only blocked writes at the OS level; a full turn wasn't run (no login on the test computer) |
-| Copilot CLI 1.0.120 | `mode` | its `plan` mode + gate | Plan mode blocks writes to the repo itself; asks for unclear commands |
-| OpenCode 2.4.4 | `gate` | config + gate (its `plan` mode alone ran `touch` without asking) | With the config every command asks; refusing one also fails a parallel one |
-| Antigravity (antigravity-acp 1.5.2) | `gate` | gate | No read-only mode; its default asks for everything, `ls` too; the command is in `rawInput.CommandLine` |
-| Gemini CLI, Qwen Code, Kimi, Cursor, Goose, DeepSeek, Grok, Kilo, Hermes, pi, custom commands and any other | `copy` | a throwaway copy + gate | Not tested (no login on the test computer); none is trusted to ask before every write |
-
-An agent moves from `copy` to `gate` or `mode` only once tested. A plan thread's fallbacks are only agents that can
-hold it where it works (on a copy, any); a turn on an agent that can't (a fallback, or one switched to) fails with
-`ModeMissing` instead of running in the user's folder, and the model panel refuses switching an in-place plan to a
-`copy` agent.
+Every agent the sandbox holds plans the same way; which agents were checked against the real agent, read from their
+source or not checked at all is in [codync-sandbox](codync-sandbox.md#2-host-integration-plan-threads-built) (**Which agents it holds**). The upstream
+check's `plan` scenario allows every card a real agent raises and finds its write refused and its `save_plan` landed,
+or, where plan mode is unavailable, the plan refused with the folder untouched (`tools/agent-upstream/scenarios.mjs`).
 
 ### Making the working thread
 
@@ -275,6 +257,32 @@ hold it where it works (on a copy, any); a turn on an agent that can't (a fallba
 - **Parts**: each part is a task whose brief is the whole plan plus "Your part"; a part may name the one it follows
   (`after`). A plan can start work again later, each start adding to `started`.
 
+### The bot's chat and its plan threads
+
+Added 2026-12-07, at the owner's word: 「plan thread 也是我的一個 thread 啊你為什麼沒有辦法溝通這也是在這個 chat 開啟的啊」.
+A plan thread opens from the bot's chat (`/plan`, or the bot's `open_plan`), so it is that chat's thread as well as
+the user's: `Task::seen_by_bot` lets the bot's work tools reach it, where every other thread the user started stays
+theirs (`users`).
+
+- `work_status` lists it, with `kind: "plan"`, `planVersion` and `workStarted` on its row; an open plan
+  (`plan::is_open`: its turn ended, no work started from it) reads `status: "open"`, not done. `recall_task` finds
+  it. The box summary in the bot's instructions counts only seated work and names the open plan threads on a line of
+  their own (`plan::summary_line`).
+- `tell_thread` passes words on to it as to any thread: a message in its transcript marked `from: host`, `relay`
+  (every client quotes it as what the thread was told). The plan thread hears them with its own line
+  (`prompts::relayed(text, Kind::Plan)`): take them into account, go on planning, save again if the plan changes; never
+  "your report". With `reply`, it answers in one short message that goes back to the chat; since a plan thread's
+  turn ends with no report, a question to one whose turn ended reopens it and is asked as to a working thread
+  (`Told::Reopened { kind: Kind::Plan }`; the call's note says it plans on and never reports), never only kept for a report that doesn't come; a question to one that hasn't started is refused (`not_started`). A text that starts with
+  `/<skill>` reaches its agent as a message the host wrote does (`market::Words::Written`): the skill is picked.
+- `steer_task` may only `stop` it (no seat to move to, no brief to replace); anything else is refused with that
+  reason. Stop, the bot's or the user's `stopWork` naming it, ends an open plan too, though it reads done between
+  turns, and closes its open start card (`plan_work_answered` `stopped`), so nothing starts from it; one the bot
+  stops stays news to the user (unread). Stopping everything (a call's stop, `stopWork` with no task) leaves open
+  plans alone. Only the user starts work from its plan.
+- Analytics: `work_told` and `work_steered` (`by: bot`) carry `kind` (`work`, `plan`); a refused steer of a plan
+  thread is `work_steered` with `refused`. An open plan stopped later sends no second `work_finished`.
+
 ### Commands and cards in the host
 
 - `/plan` in `messages::save` (a bot's own chat): `data.plan`, `sent`, and `hand_on` hands it to `plan::handle_command`.
@@ -288,8 +296,12 @@ hold it where it works (on a copy, any); a turn on an agent that can't (a fallba
 Additive; `hello.planThreads: true` on a host that has it.
 
 - `work[]` and `olderThreads` rows: `kind: "plan"` (absent for work), `planDoc: {version, title, savedAt}` (absent
-  until saved), `fromPlan: {task, version}` on a working task, `started: [task id]`, `hold: "mode" | "gate" | "copy"`,
-  `folder` (the user's, on a copy) and `startCard: true` (while its card is open) on a plan.
+  until saved), `fromPlan: {task, version}` on a working task, `started: [task id]`, `hold: "sandbox"` (always
+  since 2.64.0; `mode`, `gate` or `copy` before; every client names the sandbox only on this word), `folder` (the user's, on a copy), `startCard: true` (while its card is open) and `planOpen: true` (its turn ended
+  and no work started from it yet, with no card open: a row reads `needsYou` or `planOpen`, never both; `plan::row_fields` leaves `planOpen` out when the row's status is `needsYou`) on a plan.
+- Bots: `planUnavailable: {reason, text}` on a bot's own chat where plan mode isn't available (absent or `null`
+  where it is): `reason` one of `agent`, `computer`, `temp_folder`, `agent_folder` (an app keeps one it doesn't
+  know), `text` the host's sentence to show.
 - `readPlan {botId, taskId, version?}` → `{version, title, text, savedAt, versions: [{version, title, savedAt}]}`.
 - Entries: `Plan saved` (`notice`, `data.planDoc: {version, title}`), the start card (`data.planStart: {version,
   parts}`), `Working · … started` (`data.planWork: [task id]`), the chat's notices (`data.planThread: {id, title}`),
@@ -302,21 +314,23 @@ Every client gets the same pieces; layout follows each platform.
 | | iPhone | Android | Desktop | Terminal |
 | --- | --- | --- | --- | --- |
 | Open from the chat | `/plan` slash row; **Plan** in the composer's + menu | slash row; + menu | slash list | `/plan` |
-| Where plans list | in their group of the thread list, under a small **Plans** label below its other threads | same | same, in the sidebar thread list | no Threads list: live plans with their bot's threads on the `E` page |
+| Where plans list | in their group of the thread list, under a small **Plans** label above its other threads | same | same, in the sidebar thread list | no Threads list: live and open plans (`Planning`) with their bot's threads on the `E` page, which lists a bot whose only work is an open plan |
 | The plan | header button → sheet with a version menu | header action → sheet | side panel tab | `P` overlay |
 | Start card | the decision card, in the thread | same | same | the thread's card keys |
 | Links, read-only line | under the title, tap opens / explains | same | same | in the heading |
 
 A plan lists where the list's grouping puts it, with no section of its own: grouped by bot under its bot, by folder
 under the folder it works in (in its bot's own folder, under Recent), by computer under its computer. Inside a group
-its plans come after the group's other threads, under a small **Plans** label (none in a group without plans); in a
+its plans come first, above the group's other threads, under a small **Plans** label (none in a group without plans) that folds on a tap, a chevron, kept per group on the device with the group's own fold (`plans/<group key>`); in a
 flat part (Recent, a status group, no grouping) a plan keeps its normal place and its row carries a clipboard
-(`list.bullet.clipboard`) that says it is a plan. A plan whose start card is open lists under Needs you until it is
-answered. On a bot's Details a working plan
+(`list.bullet.clipboard`) that says it is a plan. A plan whose start card or question card is open lists under Needs you until it is
+answered. On a bot's Details an open plan (working, or ended with no work started from it: `planOpen`)
 lists under **Threads**, apart from the seated ones with an info button (`seat: false`), on every client, the terminal's included. Every entry point shows only with `hello.planThreads`. The chat's `Planning · …` and `Working from plan · …` notices
 open the plan thread on every client, without leaving the chat: the desktop opens it as a tab of the panel beside the
 conversation (Threads only once it has left the bot's work), the iPhone pushes its thread page over the chat, Android
-opens it in the bot's details sheet and the terminal opens its thread sheet.
+opens it in the bot's details sheet and the terminal opens its thread sheet. On the desktop that thread's tab opens its
+plan (its `v<n>` button, a `Plan saved` row) as one more tab of the same panel, named by the thread with the plan's
+symbol: the bot's panel has no Plan view of its own.
 
 ## Notifications
 
@@ -329,19 +343,21 @@ Host events (no content), listed in [analytics events](../reference/analytics-ev
 
 | Event | Properties |
 | --- | --- |
-| `plan_opened` | `via` (`command`, `bot`), `agent`, `hold` (`mode`, `gate`, `copy`), `snapshot` (lines carried) |
-| `plan_open_refused` | `reason` (`group`, `not_a_bot`, `limit`, `ceiling`, `not_lead`, `invalid`) |
-| `plan_saved` | `version`, `size` (`small`, `medium`, `large`) |
-| `plan_request_gated` | `kind`, `verdict` (`allowed`, `denied`), `reason` (`kind`, `no_command`, `not_listed`, `operator`, `flag`, `data_folder`, `background`) |
-| `plan_mode_restored` | `agent` (it left its read-only mode mid-session) |
+| `plan_opened` | `via` (`command`, `bot`), `agent`, `hold` (`sandbox`), `snapshot` (lines carried) |
+| `plan_open_refused` | `reason` (`group`, `not_a_bot`, `limit`, `ceiling`, `not_lead`, `invalid`, `copy`: the throwaway copy of its folder couldn't be made, `unavailable`: plan mode isn't available there) |
+| `plan_unavailable` | host: `reason` (as `planUnavailable`), `agent`, `at` (`open`, `turn`, `switch`); iOS, Android, desktop, terminal: `reason`, `at` (`menu`: the + menu, `command`: the `/` list or a bare `/plan`) |
+| `plan_saved` | `version`, `size` (`small`, `medium`, `large`), `agent` |
 | `plan_work_proposed` | `version`, `parts` |
-| `plan_work_answered` | `outcome` (`started`, `not_yet`, `changes`, `superseded`) |
+| `plan_work_answered` | `outcome` (`started`, `not_yet`, `changes`, `superseded`, `stopped`, `restart`) |
 | `plan_work_started` | `via` (`card`, `command`), `threads`, `version` |
 | `plan_viewed` (iOS, Android, desktop) | `version` |
 | `plan_link_opened` (iOS, Android) | `to` (`working`, `plan`), `stacked` |
 | `plan_notice_opened` (desktop) | `panel` (`false`: the plan thread had left the bot's work, so Threads opened) |
+| `plan_tab_opened` (desktop) | `outcome` (`shown`, `no_tab`: the panel had no tab for it) |
 
-`work_added` and `work_finished` gain `kind` (`plan` / `work`) and `fromPlan`.
+`work_added` and `work_finished` gain `kind` (`plan` / `work`) and `fromPlan`; a plan's `work_finished` carries
+`planOpen: true` when no work started from it (it stays open). `kind: plan`, `outcome: done` without `planOpen` from
+versions before the fix is the bug of a plan thread moving to Done before it was started.
 
 ## Compatibility
 
@@ -349,13 +365,17 @@ All additions; `minApp` doesn't move.
 
 - An app from before sees a plan thread as a thread the user started; its start card is an ordinary decision card it
   can answer. It doesn't show the plan, the links, the Plans label or the clipboard on a plan's row. A typed `/plan …` still works.
-- A new app on an older host: no `hello.planThreads`, so no `/plan` row or + menu item.
+- A new app on an older host: no `hello.planThreads`, so no `/plan` row or + menu item. An older host sends no
+  `planUnavailable`, so Plan shows as available and the host's own answer applies. Its plans may be held without the
+  sandbox (`hold`), so the read-only line then says nothing of one.
+- An app from before on this host shows Plan everywhere; where plan mode is unavailable the host refuses the `/plan`
+  with why, in the chat.
 - `Task::kind` defaults to `work`, so stored boxes read as before.
 
 ## Known limits
 
-- A denied request's reason isn't sent to the agent (ACP has no field for it); the prompt tells it what is refused.
-- A mode the agent leaves mid-turn is set back at its next permission request or turn, not at once.
-- A user's own Claude Code settings that allow an MCP tool of theirs let it run without the gate seeing it; plan
-  threads get no user MCP servers, so only Codync's own are there.
+- No plan mode on Windows while the host runs outside the signed-in session (a service, SSH), nor on Linux without
+  bubblewrap or Landlock 3, nor for the agents on the gaps list.
+- The sandbox limits files, not what the agent can reach: loopback servers, Unix sockets and the network stay open
+  ([codync-sandbox](codync-sandbox.md)).
 - A git copy has no untracked files.

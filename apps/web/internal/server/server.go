@@ -120,7 +120,7 @@ func (s *Server) sameOrigin(next http.Handler) http.Handler {
 // frames served from this origin by the service worker, which gives them an opaque origin.
 const appCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:; " +
-	"connect-src 'self' https: wss:; frame-src 'self'; worker-src 'self'; manifest-src 'self'; " +
+	"connect-src 'self' https: wss:; frame-src 'self' blob:; worker-src 'self'; manifest-src 'self'; " +
 	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
 
 func (s *Server) headers(next http.Handler) http.Handler {

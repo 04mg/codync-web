@@ -63,6 +63,8 @@ const LOCAL_ONLY: &[&str] = &[
     "projectMcpFailed",
     "composioCall",
     "connectorTarget",
+    // `codync-host mcp remote` telling how its server answered.
+    "connectorHealth",
     "connectorRuntime",
     // `codync-host mcp local` telling it couldn't start a connector.
     "connectorFailed",
@@ -97,6 +99,7 @@ const LOCAL_ONLY: &[&str] = &[
     "networkJoin",
     "networkLeave",
     "networkInvite",
+    "networkInviteCloud",
     "networkPeers",
     "networkRemove",
     "networkPromote",

@@ -10,7 +10,7 @@ use super::buffer::{centered, frame_box, put, u};
 use super::overlay::field_line;
 use super::style::theme;
 
-/// The key of the page of every bot's work: listed only while some bot has a live or waiting task.
+/// The key of the page of every bot's work: listed only while some bot has a live or waiting task or an open plan.
 const WORK_KEY: &str = "E";
 
 const HELP: [(&str, &str, &str); 94] = [
@@ -33,7 +33,11 @@ const HELP: [(&str, &str, &str); 94] = [
     ("CHAT", "s", "stop the bot, or cancel a resend that waits for a limit"),
     ("CHAT", "esc esc", "stop the running turn"),
     ("CHAT", "S", "send the next queued message now"),
-    ("CHAT", "D", "take back the last queued message"),
+    (
+        "CHAT",
+        "D  Y",
+        "take back / edit the last queued message (↑ in an empty box too, or after a stop the stopped one)",
+    ),
     ("CHAT", "B", "details: what the bot does in the background"),
     ("CHAT", "X", "stop the one task in the background"),
     ("CHAT", ">", "show / hide the working turn's steps (thinking details on)"),
@@ -110,7 +114,7 @@ const HELP: [(&str, &str, &str); 94] = [
     ("MOUSE", "wheel", "scroll under pointer"),
 ];
 
-/// The keys; `work`: some bot has a live or waiting task, so `E` has a page to open.
+/// The keys; `work`: some bot has a live or waiting task or an open plan, so `E` has a page to open.
 pub(super) fn help(buf: &mut Buffer, area: Rect, filter: &Editor, work: bool) {
     let t = theme();
     // Two columns fit everything from 42 rows up; shorter windows get a third.

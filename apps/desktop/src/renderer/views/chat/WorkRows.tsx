@@ -1,6 +1,7 @@
 import { useContext, useRef, useState, type ReactNode } from 'react'
 import type { Bot } from '@shared/models'
-import { canCutIn, heldForUsage, groupChatLine, showsThreads, taskLine, pendingAsks, waitsForUsage, whereLine, wherePath, workSections, type GroupChat, type WorkTask } from '@shared/work'
+import { isOpenPlan } from '@shared/plans'
+import { canCutIn, heldForUsage, groupChatLine, showsThreads, taskLine, cardAsk, waitsForUsage, whereLine, wherePath, workSections, type GroupChat, type WorkTask } from '@shared/work'
 import { BotAvatar } from '../../components/Avatar'
 import { Button, IconButton } from '../../components/Controls'
 import { Icon } from '../../components/Icon'
@@ -11,6 +12,7 @@ import { useTr } from '../../lib/use-language'
 import { analytics } from '../../store/analytics'
 import { useStore } from '../../store/context'
 import { OpenBot } from '../NavRail'
+import { OpenConversation } from './DetailsPanel'
 import { threadMark } from '../../lib/notification-dot'
 import { CutInDialog, StopWorkDialog } from './WorkDialogs'
 import { WorkDot } from './WorkMark'
@@ -36,12 +38,12 @@ export function LiveWork({ bot, openCard, openThread, openSettings, plain = fals
   const store = useStore()
   const sections = workSections(bot.work, bot.maxThreads)
   const { threads, inUse, atOnce, free, box } = sections
-  const asks = pendingAsks(store.allEntries(bot.id), tr)
   const cutIn = canCutIn(bot.work, bot.maxThreads)
   const offline = store.isOffline
   const [stopping, setStopping] = useState<string | null>(null)
   const [cuttingIn, setCuttingIn] = useState<WorkTask | null>(null)
   const stop = (task: WorkTask) => <IconButton title="Stop" icon="stop.fill" size={24} disabled={offline} onClick={() => setStopping(task.id)} />
+  const drop = (task: WorkTask) => <IconButton title="Drop" icon="xmark" size={24} disabled={offline} onClick={() => store.dropWork(bot.id, task.id)} />
   // `outside`: a row outside the seats: its opening is counted and it carries the info button.
   const liveRow = (task: WorkTask, outside = false) => {
     const opened = (open: () => void) => () => {
@@ -51,6 +53,8 @@ export function LiveWork({ bot, openCard, openThread, openSettings, plain = fals
     // A row with a thread opens it, one that needs the user too (the thread shows the card it waits on; a usage
     // limit's resend has none in the chat); one that needs the user without a thread, the chat at its card.
     const needsYou = task.status === 'needsYou'
+    // An open plan's turn has ended: nothing runs to time or stop, so it is dropped instead.
+    const openPlan = isOpenPlan(task)
     const open = task.thread
       ? () => {
           if (needsYou) analytics.track({ event: 'needs_you_opened', target: 'thread' })
@@ -63,11 +67,11 @@ export function LiveWork({ bot, openCard, openThread, openSettings, plain = fals
       <WorkRow
         key={task.id}
         task={task}
-        line={(needsYou && asks.get(task.id)) || taskLine(task, tr)}
+        line={(needsYou && task.card && cardAsk(task.card, tr)) || taskLine(task, tr)}
         open={open && opened(open)}
-        time={!needsYou && task.startedAt !== null ? <Timer since={task.startedAt} /> : null}
+        time={needsYou || openPlan || task.startedAt === null ? null : <Timer since={task.startedAt} />}
         always={outside ? <OutsideInfo /> : null}
-        onHover={stop(task)}
+        onHover={openPlan ? drop(task) : stop(task)}
       />
     )
   }
@@ -89,7 +93,7 @@ export function LiveWork({ bot, openCard, openThread, openSettings, plain = fals
             </>
           ) : null}
           {at > 0 ? <IconButton title="First" icon="arrow.up.to.line" size={24} disabled={offline} onClick={() => store.workFirst(bot.id, task.id)} /> : null}
-          <IconButton title="Drop" icon="xmark" size={24} disabled={offline} onClick={() => store.dropWork(bot.id, task.id)} />
+          {drop(task)}
         </>
       }
     />
@@ -170,9 +174,13 @@ function GroupChatRow({ chat }: { chat: GroupChat }) {
   const store = useStore()
   const openBot = useContext(OpenBot)
   const group = store.bots.get(chat.group)
+  const openConversation = useContext(OpenConversation)
   const open = () => {
     analytics.track({ event: 'outside_thread_opened', kind: 'reply' })
-    openBot?.({ computerId: store.computer.id, botId: chat.group })
+    if (group?.conversation) {
+      analytics.track({ event: 'conversation_opened', from: 'work', found: true })
+      openConversation(group.id)
+    } else openBot?.({ computerId: store.computer.id, botId: chat.group })
   }
   return (
     <HStack gap={4} className="work-row" data-work-status={chat.status}>

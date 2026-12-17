@@ -59,7 +59,8 @@ pub async fn call(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result
     match name {
         "list_agents" => {
             let now = now_ms();
-            let agents: Vec<Value> = codync_agent::backends::list()
+            let agents: Vec<Value> = codync_agent::backends::list_async()
+                .await?
                 .into_iter()
                 .filter(|a| a["installed"] == true || a["available"] == true)
                 .map(|a| {
@@ -77,7 +78,7 @@ pub async fn call(hub: &Arc<Hub>, bot: &str, name: &str, args: &Value) -> Result
                 "agents": agents,
             });
             if let Some(agent) = args["agent"].as_str().filter(|a| !a.is_empty()) {
-                out["models"] = crate::agent::auth::models(&hub.store, agent, None).await?["models"].clone();
+                out["models"] = crate::agent::auth::models(hub, agent, None).await?["models"].clone();
             }
             Ok(out)
         }

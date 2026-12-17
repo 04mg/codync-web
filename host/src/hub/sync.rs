@@ -21,7 +21,7 @@ impl Hub {
         // Null where Codync doesn't summarize the chat. The sizes it may take: none until the agent tells its window.
         let compacts = crate::agent::bot::offers_threshold(&self.store, cfg);
         v["compaction"] = if compacts { v["compaction"].take() } else { Value::Null };
-        let window = compacts.then(|| crate::agent::bot::context_window(&self.store, &cfg.id)).flatten();
+        let window = compacts.then(|| crate::agent::bot::context_window(&self.store, cfg)).flatten();
         v["compactionTokens"] = json!(window.and_then(codync_mem::compaction::sizes));
         // Where the agent compacts on its own by the user's settings, shown beside Auto ("Default · 400K").
         v["agentCompactSize"] =
@@ -29,6 +29,10 @@ impl Hub {
         if !cfg.is_group() {
             v["harnessMemoryShared"] = crate::agent::own_memory::shared(cfg).into();
             v["sharedMemory"] = crate::chat::memory::shared(cfg).into();
+            v["codyncMemory"] = crate::chat::memory::on(cfg).into();
+            // Whether the bot keeps what the user says about themselves, as its switch and its memories make it: the
+            // line under "Remember things about you".
+            v["rememberingPerson"] = crate::chat::memory::person(cfg).into();
             v["memoryRev"] = self.store.memory_rev().into();
             v["devServers"] = self.dev_servers.wire(&cfg.id);
             // What the bot works on away from the chat, and what waits for it.
@@ -46,6 +50,10 @@ impl Hub {
             v["projectGitRepos"] = repos.into();
             // Whether the host can run git at all: without it a repository gets no worktrees either.
             v["gitInstalled"] = crate::git::installed().into();
+            // Why the chat offers no plan mode (`/plan`), where the OS sandbox can't hold its agent there.
+            v["planUnavailable"] = crate::chat::work::plan::unavailable_in_chat(&self.store, cfg)
+                .map(|u| json!({"reason": u.why, "text": crate::chat::work::plan::unavailable_message(&u)}))
+                .into();
         }
         let rt = if cfg.is_group() {
             // A group has no agent: Fast mode belongs to its members.
@@ -67,6 +75,9 @@ impl Hub {
         if !cfg.is_group() {
             // The commands of the agent the bot runs on now: a fallback's while it answers.
             v["agentCommands"] = json!(crate::agent::bot::agent_commands(&self.store, cfg, rt.agent(cfg)));
+            // Why side questions don't run for it on this computer (no OS sandbox holds its agent): every client shows
+            // it on `/side`. Absent where they run.
+            v["sideUnavailable"] = crate::chat::side::unavailable(&self.store, cfg).into();
             // How it stands to what shows it outside its chat (a Live Activity, an ongoing notification, a tray):
             // the chat's status with its work in the background, as the pushes say it.
             let (status, started_at) = crate::chat::work::outside(self, cfg, &rt);
@@ -129,14 +140,20 @@ mod tests {
         let claude = hub.bot_value_for_test("c");
         assert_eq!(claude["compaction"], 300_000);
         assert!(claude["compactionTokens"].is_null(), "no window reported yet");
-        hub.store.kv_set("context.window.c", "1000000").unwrap();
+        hub.store.kv_set("fallback.window.c.claude", "1000000").unwrap();
         assert_eq!(
             hub.bot_value_for_test("c")["compactionTokens"],
             json!({"min": 50_000, "max": 960_000, "step": 10_000, "presets": (1..=9).map(|n| n * 100_000).collect::<Vec<u64>>()})
         );
 
         let gemini = hub.bot_value_for_test("g");
-        assert!(gemini["compaction"].is_null() && gemini["compactionTokens"].is_null(), "Codync can't compact it");
+        assert!(gemini["compaction"].is_null() && gemini["compactionTokens"].is_null(), "not known to report its use");
+        hub.store.kv_set("fallback.window.g.codex", "200000").unwrap();
+        assert!(hub.bot_value_for_test("g")["compaction"].is_null(), "a window another agent reported");
+        hub.store.kv_set("fallback.window.g.gemini", "1000000").unwrap();
+        let gemini = hub.bot_value_for_test("g");
+        assert_eq!(gemini["compaction"], 300_000, "it reports how full its context is");
+        assert_eq!(gemini["compactionTokens"]["max"], 960_000);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -166,6 +183,20 @@ mod tests {
 
         hub.set_entry(&first.id, &json!({"status": "answered"})).unwrap();
         assert_eq!(badges(), [(json!(1), json!(1))], "answering one card sends the bot");
+
+        // A choice, a sign-in and a password request wait on the user too.
+        let notice = |data| hub.add_entry(&Lane::main("b"), EntryKind::Notice, 1, &data).unwrap();
+        notice(json!({"decision": true, "status": "pending"}));
+        notice(json!({"connectionRequest": {"kind": "agent", "status": "pending"}}));
+        let password = notice(json!({"connectionRequest": {"kind": "login", "status": "pending"}}));
+        assert_eq!(badges().last(), Some(&(json!(4), json!(4))));
+        assert_eq!(hub.bot_value("b").unwrap()["dot"], "needsYou");
+        assert_eq!(hub.store.totals().waiting, 4, "the icon counts them");
+        assert!(hub.store.waiting_cards("b").unwrap().iter().all(crate::store::Entry::waits_on_user));
+        // A restart keeps the requests: only approvals and choices expire.
+        hub.store.expire_pending().unwrap();
+        assert_eq!(hub.store.badge("b", 0).waiting, 2);
+        assert!(hub.store.entry(&password.id).unwrap().waits_on_user());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

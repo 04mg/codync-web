@@ -9,6 +9,7 @@ import type { BotStore } from '../store/bot-store'
 import { botDetail } from './tray-summary'
 import { permissionHeadline, sortedOptions } from './chat/PermissionCard'
 import { permissionOptionLabel } from './chat/requests'
+import { toolTitle } from './chat/tool-labels'
 import { trNow } from '../lib/tr-now.ts'
 
 /** Tool calls in the island's ticker. */
@@ -42,7 +43,7 @@ function islandSummary(app: AppModel): IslandSummary {
     bots: app.roster
       .filter((i) => !isGroup(i.bot))
       .map((i) => islandBot(i.store, i.bot, refKey(i.ref), many ? `${i.bot.name} · ${i.computer.name}` : i.bot.name)),
-    permissions: app.roster.flatMap(pendingCards),
+    permissions: [...app.roster, ...app.conversations].flatMap(pendingCards),
     usage: app.local?.usage.providers ?? [],
   }
 }
@@ -61,7 +62,7 @@ function islandBot(store: BotStore, bot: Bot, ref: string, name: string): Island
     folder: folderName(bot, trNow),
     detail: botDetail(bot),
     steps: isWorking(bot)
-      ? entries.filter((e) => e.kind === 'tool').slice(-STEPS).map((e) => ({ title: e.data.title || trNow('Use a tool'), kind: e.data.toolKind ?? 'other' }))
+      ? entries.filter((e) => e.kind === 'tool').slice(-STEPS).map((e) => ({ title: toolTitle(e.data, trNow) ?? (e.data.title || trNow('Use a tool')), kind: e.data.toolKind ?? 'other' }))
       : [],
     error: bot.status === 'failed' ? (lastError(entries) ?? null) : null,
   }
@@ -70,20 +71,29 @@ function islandBot(store: BotStore, bot: Bot, ref: string, name: string): Island
 /** The text of the conversation's last error notice. */
 const lastError = (entries: Entry[]) => entries.findLast((e) => e.kind === 'notice' && e.data.style === 'error')?.data.text
 
-/** A conversation's unanswered approval cards; in a group, the member that asks. */
+// ponytail: more choices than this don't fit the island; they're answered in the chat.
+const ISLAND_CHOICES = 4
+
+/** A conversation's unanswered approval cards and short choice cards; in a group, the member that asks. */
 function pendingCards({ ref, bot, store }: RosterItem): IslandPermission[] {
   return store
     .allEntries(bot.id)
-    .filter((e) => e.kind === 'permission' && e.data.status === 'pending')
+    .filter((e) => {
+      if (e.data.status !== 'pending') return false
+      const choices = e.data.decision ? (e.data.choices?.length ?? 0) : 0
+      return e.kind === 'permission' || (choices > 0 && choices <= ISLAND_CHOICES)
+    })
     .map((e) => {
       const author = (e.data.author ? store.bots.get(e.data.author) : undefined) ?? bot
       return {
         ref: refKey(ref),
         entryId: e.id,
         bot: { customIcon: author.customIcon, name: author.name, shape: author.avatarShape, color: author.avatarColor, backend: store.backendName(author.backend) },
-        headline: permissionHeadline(e.data.toolKind),
-        title: e.data.title ?? '',
-        options: sortedOptions(e.data.options ?? []).map((o) => ({ id: o.optionId, label: permissionOptionLabel(o, trNow), kind: o.kind })),
+        headline: e.data.decision ? trNow('Asks you to choose') : permissionHeadline(e.data.toolKind),
+        title: e.data.decision ? (e.data.question ?? '') : (toolTitle(e.data, trNow) ?? e.data.title ?? ''),
+        options: e.data.decision
+          ? (e.data.choices ?? []).map((c) => ({ id: c, label: c, kind: 'choice' }))
+          : sortedOptions(e.data.options ?? []).map((o) => ({ id: o.optionId, label: permissionOptionLabel(o, trNow), kind: o.kind })),
         answering: store.answering.get(e.id) ?? null,
       }
     })

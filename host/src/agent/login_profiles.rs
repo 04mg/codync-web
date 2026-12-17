@@ -141,25 +141,7 @@ fn resolve(store: &Store, backend: &str, profile: Option<&str>) -> Result<Option
 }
 
 /// A login profile that couldn't be added, changed or removed, with why for analytics (`category`).
-#[derive(Debug)]
-pub struct Refused {
-    pub category: &'static str,
-    message: String,
-}
-
-impl Refused {
-    fn error(category: &'static str, message: String) -> anyhow::Error {
-        Self { category, message }.into()
-    }
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Refused {}
+pub use crate::analytics::Refused;
 
 /// The login profiles agent processes run on now, one entry per process (`Running`).
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -316,13 +298,14 @@ pub async fn remove(hub: &Hub, id: &str) -> Result<()> {
     if RUNNING.locked().iter().any(|running| running == id) || hub.terms.signing_in(id) {
         let why = "An agent is still running on this login profile, its usage is being checked, or its sign-in is \
                    open. Try again once it's done.";
-        return Err(Refused::error("in_use", why.into()));
+        return Err(Refused::error("in_use", why));
     }
     match profile.kind {
         Kind::Account => account::remove(&profile.account).await?,
         Kind::ApiKey => keys::forget(&hub.store, id)?,
     }
     crate::agent::auth::forget_model_list(&hub.store, &profile.account.agent, id);
+    crate::agent::mcp_status::forget(&hub.store, &profile.account.agent, id);
     change(&hub.store, |profiles| {
         profiles.retain(|p| p.account.id != id);
         Ok(())
@@ -343,6 +326,16 @@ fn users(store: &Store, id: &str) -> Result<Vec<String>> {
     names.sort();
     names.dedup();
     Ok(names)
+}
+
+/// Variables pointing an account login profile at its folder, without touching the vault or spawning anything.
+/// Empty for the default login (`None`) or an API key profile; errors if a named profile was removed.
+pub fn account_env(store: &Store, backend: &str, profile: Option<&str>) -> Result<Vec<(String, String)>> {
+    let Some(profile) = resolve(store, backend, profile)? else { return Ok(Vec::new()) };
+    match profile.kind {
+        Kind::Account => account::env(&profile.account),
+        Kind::ApiKey => Ok(Vec::new()),
+    }
 }
 
 /// What `backend`'s process needs to run on `profile`: an account's folder, or an API key profile's variables (with

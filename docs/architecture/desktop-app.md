@@ -24,7 +24,7 @@ reaching the end of a history response determines when there are no earlier mess
 |---|---|
 | `src/main/` | Main process: host service (`host-controller.ts`), loopback HTTP/SSE proxy (`host-proxy.ts`), menu bar/tray, windows, account sign-in (Clerk Frontend API, `account.ts`), cloud API and device key (`cloud.ts`), updates (`updates.ts`), SSH tunnels (`ssh.ts`), Codync Screen agent (`screen.ts`), on-device speech (`speech.ts`) and its [voice input shortcut](../features/voice-call.md#voice-input-shortcut) (`voice-shortcut.ts`), browser sign-in callbacks (`auth.ts`), the [notch island](../features/notch-island.md) window (`island.ts`), system notifications for host alerts (`notifications.ts`, [desktop notifications](../design/push-and-live-activity.md#desktop-app)), [error tracking](../features/analytics.md#error-tracking) (`error-reports.ts`) and reloading a crashed window (`renderer-recovery.ts`) |
 | `src/preload/` | The `window.codync` bridge (types in `src/shared/ipc.ts`) |
-| `src/renderer/store/` | `BotStore` (port of kit's; `bot-store.ts` actions over `bot-sync.ts` events stream and `bot-mirror.ts` state), `AppModel` (window state, approvals), `CloudModel` (claims, cloud default), `AccountSession`, `ScreenSession` (another computer's screen over WebRTC, `screen-session.ts`) |
+| `src/renderer/store/` | `BotStore` (port of kit's; `bot-store.ts` actions over `bot-sync.ts` events stream and `bot-mirror.ts` state; the events that came in while the window was busy are applied together and drawn once, `client/event-batch.ts`, so bots that write faster than the window draws never pile up), `AppModel` (window state, approvals), `CloudModel` (claims, cloud default), `AccountSession`, `ScreenSession` (another computer's screen over WebRTC, `screen-session.ts`) |
 | `src/renderer/components/` | Design system: controls, overlays (sheets, dialogs, menus), SF Symbol icons, character avatars, thinking orbs. Their behavior (focus trap and return, keyboard navigation, Escape and outside-click dismissal, anchored positioning, ARIA) is [Base UI](https://base-ui.com)'s (`@base-ui/react`): `Sheet` and `Dialog` are its `Dialog`, `AnchoredMenu` its `Menu` (with `FilterProvider` for a searchable one, `SubmenuRoot` for a submenu beside a row), `AnchoredPanel` (a panel of its own beside an anchor) its `Popover`, `Switch` its `Switch`, `SegmentedChoice` and `TabChoice` its `Tabs`, `ChipChoice` its `RadioGroup`. The look stays ours (theme tokens, `overlay.css` / `controls.css` on Base UI's `data-*` states); what every layer shares (window drag strips standing down, close requests, Escape) is in `layer.tsx`; only this folder imports Base UI (ESLint) |
 | `src/renderer/views/` | Screens, mirroring kit's folders (`thread/`, `bots/`, `marketplace/`, `settings/`, `routines/`, `call/`, `screen/`); ⌘F find in the open chat is `FindBar.tsx` over `use-conversation-find.ts`, which searches what messages say in the transcript (`data-find-root`; only text under `data-find-text`, as on the phones and the terminal; `data-find-block` keeps a table cell's text to itself) and paints matches with CSS custom highlights (`lib/transcript-find.ts`), keeping the current match as messages load and scrolling it into view on both axes (`lib/find-position.ts`) |
 | `native/speech-macos/` | `codync-speech`, a Swift helper running SFSpeechRecognizer for on-device calls |
@@ -50,8 +50,8 @@ does not discard its position. One selected computer gets no heading. Inside eac
 the lead bot comes first, then pinned rows, then foldable section headers in device-local order, initially sorted by name (name,
 bot count, and while folded the highest [notification dot](../design/notification-dots.md) of what's inside, no count; folded state saved on this device), then rows in no
 section (under a "Bots" label when there are sections). A row's right-click menu has Move to
-section (not the lead's), a section header's has Rename section and Remove section (both only for
-a host at 2.32.0 or newer); a move or rename the host refuses is put back. Bots stay among their
+section (not the lead's), a section header's has Rename section and Remove section (all of them once
+the host answered); a move or rename the host refuses is put back. Bots stay among their
 computer's bots (the lead stays on top, pinned bots move among all pinned bots, an unpinned bot
 also stays inside its section); drag a bot row or press Alt+Up/Down on the selected bot to reorder
 it ([bot order](../features/computer-order.md#bot-order), synced through the host), and
@@ -101,7 +101,7 @@ The TUI connects to one host at a time, so it keeps its single roster.
   say from the Run key and the app at once, exits). App updates stop the host first, as on macOS.
   Agents start through `cmd /c` (`host/crates/agent/src/shell.rs`), setup terminals use ConPTY
   (`portable-pty`), and the vault key lives in Credential Manager. Not on Windows yet: Remote
-  screen and the `computer` MCP (no screen helper), on-device speech, the Claude Code status
+  screen (no screen helper; bots' [computer use](../features/computer-use.md) works), on-device speech, the Claude Code status
   line hook (usage still comes from `claude -p /usage`, ACP and each agent's own report), and `curl | bash` installers (npm installs and Claude Code's PowerShell installer
   work). The tray icon is the app icon; left-click opens the chat, right-click the menu.
 - **Remote screen** on macOS registers `CodyncScreen.app` (built from the Xcode `Screen` target)
@@ -175,7 +175,7 @@ it builds in seconds). Packaging stops if the bundled host or the speech helper 
 `dev-app` profile, and signatures without Apple's timestamp server (only notarized builds need it;
 asking it for every file adds about 5 minutes). `CODYNC_HOST_PROFILE` (`dev-app` or `release`)
 overrides the host's profile: the release workflow's Windows dry runs on PRs into `dev` build
-`dev-app`, since nothing they make ships (its macOS job keeps `release`, the profile its cache holds).
+`dev-app`, since nothing they make ships (its macOS job runs only on tags, manual runs and release PRs into `main`, all on `release`).
 Extra electron-builder flags go after `--`.
 `dist:mac:dev` signs with the team 7FUM8A8H72 development certificate (`CSC_NAME` in
 `package.json`): the Screen launch agent only runs code from that team, and the keychain holds

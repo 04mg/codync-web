@@ -25,6 +25,7 @@ test('a chain without the user goes on until its agent nears the usage limit, th
     }
     const first = await make('Chain first', 'claude')
     const second = await make('Chain second', 'custom')
+    // With no pause between them they write faster than a slow computer draws the window, which still has to answer.
     writeFileSync(join(first.cwd, 'handoff.json'), JSON.stringify({ target: second.id }))
     writeFileSync(join(second.cwd, 'handoff.json'), JSON.stringify({ target: first.id }))
 
@@ -32,7 +33,7 @@ test('a chain without the user goes on until its agent nears the usage limit, th
     await typeMessage(page, 'CHAIN')
     const transcript = page.locator('.transcript')
     // No hop limit: the chain runs past 8 handoffs each way with no usage reading to stop it.
-    const handoffs = async () => (await api<{ entries: { data: { delegationId?: string } }[] }>(page, 'history', { botId: first.id, limit: 200 })).entries.filter((e) => e.data.delegationId).length
+    const handoffs = async () => (await api<{ entries: { data: { conversation?: unknown } }[] }>(page, 'history', { botId: first.id, limit: 200 })).entries.filter((e) => e.data.conversation).length
     await expect.poll(handoffs, { timeout: 90_000 }).toBeGreaterThan(10)
     // Past 90% with the brake off (the default), the chain goes on; turned on, it pauses.
     await claudeStatusline(95)

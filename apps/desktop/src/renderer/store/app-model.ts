@@ -192,6 +192,11 @@ export class AppModel extends Observable {
     return this.botsOnEveryComputer((store) => store.roster)
   }
 
+  /** Every computer's conversations between bots. */
+  get conversations(): RosterItem[] {
+    return this.botsOnEveryComputer((store) => store.conversations)
+  }
+
   /** Every computer's box of threads without a bot, where one started. */
   get plainBoxes(): RosterItem[] {
     return this.botsOnEveryComputer((store) => (store.plainBox ? [store.plainBox] : []))
@@ -214,6 +219,12 @@ export class AppModel extends Observable {
 
   get selectedStore() {
     return this.selection ? this.store(this.selection.computerId) : null
+  }
+
+  /** The account's Codync Cloud computers this app reaches through the relay: the Network page adds them like the ones it
+   * manages over SSH. */
+  get cloudStores() {
+    return [...this.stores.values()].filter((s) => !s.isLoopback && s.cloudHosting !== null)
   }
 
   /** Computers this app manages over loopback (itself and SSH tunnels), this one first: they take approvals and pairing. */
@@ -267,11 +278,11 @@ export class AppModel extends Observable {
   }
 
   get needsAttention() {
-    return this.roster.some((i) => i.bot.status === 'needsYou') || this.approvals.length > 0
+    return [...this.roster, ...this.conversations].some((i) => i.bot.status === 'needsYou') || this.approvals.length > 0
   }
 
   get working() {
-    return this.roster.filter((i) => i.bot.status === 'working' || i.bot.status === 'needsYou').length
+    return [...this.roster, ...this.conversations].filter((i) => i.bot.status === 'working' || i.bot.status === 'needsYou').length
   }
 
   get errorMessage(): string | null {

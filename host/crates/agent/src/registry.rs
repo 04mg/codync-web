@@ -12,14 +12,22 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 
 const URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 /// Upstream updates hourly; once a day is plenty for picking agents.
 const REFRESH_EVERY: Duration = Duration::from_hours(24);
 
 static CACHE: Mutex<Option<Value>> = Mutex::new(None);
+
+/// How long a list of agents waits for the first download, well inside a client's 20 s for its `hello`.
+// ponytail: a first download slower than this leaves the agents that need it out of lists already sent, until the
+// client asks again; an event carrying the new list would cover it.
+const FIRST_DOWNLOAD_WAIT: Duration = Duration::from_secs(5);
+/// The first download runs, with no saved copy to answer from meanwhile.
+static FIRST_DOWNLOAD: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
 
 /// How this machine would launch a registry agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +61,35 @@ pub(crate) fn set_cache(registry: Option<Value>) {
     *CACHE.locked() = registry;
 }
 
-pub async fn refresh_loop() {
+/// For a test: what [`refresh_loop`] notes as its first download starts and ends (its caller is Unix only).
+#[cfg(all(test, unix))]
+pub(crate) fn set_first_download(running: bool) {
+    FIRST_DOWNLOAD.send_replace(running);
+}
+
+/// Waits for the first download when one runs, so a new host's first lists hold what the registry adds.
+pub(crate) async fn first_download() {
+    let mut running = FIRST_DOWNLOAD.subscribe();
+    if tokio::time::timeout(FIRST_DOWNLOAD_WAIT, running.wait_for(|running| !running)).await.is_err() {
+        tracing::warn!("the first ACP registry download is slow; listing the agents without it");
+    }
+}
+
+/// Keeps the registry fresh. The first download counts as running from this call on, not from the first poll, until
+/// a saved copy turns out to make waiting for it needless.
+pub fn refresh_loop() -> impl Future<Output = ()> + Send {
+    FIRST_DOWNLOAD.send_replace(true);
+    refresh_forever()
+}
+
+async fn refresh_forever() {
+    match tokio::task::spawn_blocking(agents).await {
+        Ok(saved) if !saved.is_empty() => {
+            FIRST_DOWNLOAD.send_replace(false);
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = format!("{error:#}"), "couldn't read the saved ACP registry"),
+    }
     loop {
         match fetch().await {
             Ok(v) => {
@@ -66,6 +102,7 @@ pub async fn refresh_loop() {
                 tracing::info!(error = format!("{error:#}"), "ACP registry refresh failed; using the cached copy");
             }
         }
+        FIRST_DOWNLOAD.send_replace(false);
         tokio::time::sleep(REFRESH_EVERY).await;
     }
 }
@@ -129,6 +166,11 @@ pub fn needs_node(agent: &Value) -> bool {
     d["npx"].is_object() && binary(d).is_none()
 }
 
+/// The arguments this machine's downloadable build of `agent` starts with, when it has one.
+pub fn binary_args(agent: &Value) -> Option<String> {
+    binary(&agent["distribution"]).map(args_of)
+}
+
 fn args_of(v: &Value) -> String {
     v["args"]
         .as_array()
@@ -158,6 +200,7 @@ fn contained(rel: &str) -> Option<&Path> {
 
 /// How to run a registry agent: `program` alone (what ACP `terminal` sign-in
 /// methods add their own args to) and `args` for its ACP mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cmd {
     pub program: String,
     pub args: String,
@@ -185,6 +228,15 @@ impl Candidate {
         match self {
             Self::Ready(cmd) => Ok(cmd),
             Self::Build(agent) => command(&agent, progress).await,
+        }
+    }
+
+    /// Starting it downloads nothing first. A build that can't be told ([`downloaded`]: every uvx one) counts as not
+    /// here; one this computer can't run at all downloads nothing, and [`resolve`](Self::resolve) says what it needs.
+    pub async fn on_computer(&self) -> bool {
+        match self {
+            Self::Ready(_) => true,
+            Self::Build(agent) => launch_kind(agent).is_none() || downloaded(agent).await == Some(true),
         }
     }
 }
@@ -296,7 +348,8 @@ async fn npm_cache() -> Result<&'static Path> {
 /// cache. `None`: it isn't known (a uvx build, whose cache isn't read, or no npm to ask where its cache is).
 pub(crate) async fn downloaded(agent: &Value) -> Option<bool> {
     match launch_kind(agent)? {
-        Launch::Download => Some(binary_dir(agent).is_ok_and(|dir| dir.is_dir())),
+        // Its installer's own completion mark: a download cut short leaves the folder without it.
+        Launch::Download => Some(binary_dir(agent).is_ok_and(|dir| dir.join(".installed").is_file())),
         Launch::Npx => {
             let package = agent["distribution"]["npx"]["package"].as_str()?;
             let cache = npm_cache().await.ok()?;
@@ -353,23 +406,15 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
         bail!("refusing a non-HTTPS download for {id}");
     }
     progress(&format!("Downloading {}…", agent["name"].as_str().unwrap_or(id)));
-    let bytes = (super::setup::get().http)()
-        .get(url)
-        .timeout(Duration::from_mins(10))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await
-        .with_context(|| format!("downloading {id}"))?;
+    let file_name = asset_name(url);
+    let bytes =
+        download(url, Duration::from_mins(10)).await.with_context(|| format!("downloading {file_name} for {id}"))?;
     if let Some(want) = target["sha256"].as_str()
         && !sha256_hex(&bytes).eq_ignore_ascii_case(want)
     {
         bail!("download checksum mismatch for {id}");
     }
     progress("Installing…");
-    let file_name =
-        url.rsplit('/').next().and_then(|f| f.split('?').next()).and_then(safe_component).unwrap_or("download");
     let (dir2, file_name, cmd) = (dir.clone(), file_name.to_owned(), cmd.to_owned());
     tokio::task::spawn_blocking(move || -> Result<()> {
         let _ = std::fs::remove_dir_all(&dir2);
@@ -384,6 +429,20 @@ async fn install_binary(agent: &Value, target: &Value, cmd: &Path, progress: &im
     .await?
     .with_context(|| format!("installing {id}"))?;
     Ok(dir)
+}
+
+/// The file name at the end of `url`, without its query.
+fn asset_name(url: &str) -> &str {
+    url.rsplit('/').next().and_then(|f| f.split('?').next()).and_then(safe_component).unwrap_or("download")
+}
+
+/// GETs `url` whole. Errors leave the URL out: a release asset redirects to a signed, temporary URL, and the error is
+/// shown in the chat (#783).
+async fn download(url: &str, timeout: Duration) -> Result<Vec<u8>> {
+    async { (super::setup::get().http)().get(url).timeout(timeout).send().await?.error_for_status()?.bytes().await }
+        .await
+        .map(Vec::from)
+        .map_err(|e: reqwest::Error| e.without_url().into())
 }
 
 /// The builds this host run has started agents from. One may still run, and an adapter can open each new session with
@@ -509,6 +568,21 @@ mod tests {
         assert!(kept, "the running agent's next session needs the claude beside it");
     }
 
+    /// A download cut short (the host stopped while it unpacked) leaves the build's folder without `.installed`: it
+    /// isn't downloaded, so reading the agent's models doesn't start it, nor its download again.
+    #[tokio::test]
+    async fn a_download_cut_short_is_not_downloaded() {
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        let agent = json!({"id": id, "version": "1.0.0", "distribution": {"binary": {platform().unwrap(): {"archive": "x", "cmd": "./x"}}}});
+        let dir = crate::setup::get().data_dir.join("agents").join(&id).join("1.0.0");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cut_short = downloaded(&agent).await;
+        std::fs::write(dir.join(".installed"), "").unwrap();
+        let finished = downloaded(&agent).await;
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        assert_eq!((cut_short, finished), (Some(false), Some(true)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn raw_binary_extract_marks_executable() {
@@ -546,5 +620,29 @@ mod tests {
         assert!(contained("./dist-package/cursor-agent").is_some());
         assert!(contained("../../bin/sh").is_none());
         assert!(contained("/bin/sh").is_none());
+    }
+
+    /// #783: an agent download that breaks off (here: a body shorter than its `Content-Length`) is shown in the chat
+    /// as "Couldn't start the agent: {e:#}". GitHub release assets redirect to a signed, temporary URL; the error
+    /// must name the asset, not that URL with its query (signature, JWT).
+    #[tokio::test]
+    async fn a_broken_download_does_not_show_the_signed_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort").await;
+        });
+        let url = format!("http://127.0.0.1:{port}/claude-agent-acp-darwin-arm64.zip?sig=SECRET&jwt=eyJTOKEN");
+        let error = download(&url, Duration::from_secs(10))
+            .await
+            .with_context(|| format!("downloading {} for claude-acp", asset_name(&url)))
+            .expect_err("the body breaks off");
+        let shown = format!("{error:#}");
+        assert!(shown.contains("downloading claude-agent-acp-darwin-arm64.zip for claude-acp"), "{shown}");
+        assert!(!shown.contains("SECRET") && !shown.contains("eyJTOKEN"), "the chat shows the signed URL: {shown}");
     }
 }

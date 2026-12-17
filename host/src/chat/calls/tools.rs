@@ -40,6 +40,7 @@ pub async fn call(hub: &Arc<Hub>, call: &str, name: &str, args: &Value, lines: &
             "recent_messages" => Ok(recent(hub, &cfg, args["count"].as_i64().unwrap_or(6))),
             "answer_approval" => answer(hub, &cfg, args["option"].as_str().unwrap_or_default()),
             "stop_bot" => stop(hub, &cfg),
+            // With Codync's memory off the memory tool answers so itself.
             "search_memory" if !cfg.is_group() => {
                 crate::chat::memory::tool_call(hub, &cfg.id, "search_memory", args).await
             }
@@ -57,12 +58,10 @@ fn relay(hub: &Arc<Hub>, cfg: &BotConfig, call: &str, text: &str) -> Result<Valu
         return Ok(json!({"error": "Nothing to send."}));
     }
     let said = super::take_said(&hub.store, call)?;
-    let text = if said.is_empty() || said == text {
-        text.to_owned()
-    } else {
-        format!("{text}\n\n[The user's own words on the call: «{said}»]")
-    };
-    let data = json!({"text": text, "attachments": [], "call": call, "from": "voice"});
+    let mut data = json!({"text": text, "attachments": [], "call": call, "from": "voice"});
+    if !said.is_empty() && said != text {
+        data[super::CALL_WORDS] = said.into();
+    }
     crate::chat::messages::post(hub, cfg, data)?;
     Ok(json!({"sent": true, "note": "The bot's reply will arrive as a separate message."}))
 }
@@ -115,7 +114,9 @@ pub(super) fn waiting(recent: &[Entry]) -> Option<Waiting<'_>> {
 
 /// What an approval card asks and its options' names.
 pub(super) fn approval(data: &Value) -> (&str, Vec<&str>) {
-    let request = data["title"].as_str().or_else(|| data["command"].as_str()).unwrap_or_default();
+    let request = (data["tool"]["title"].as_str().or_else(|| data["title"].as_str()))
+        .or_else(|| data["command"].as_str())
+        .unwrap_or_default();
     (request, data["options"].as_array().into_iter().flatten().map(option_word).filter(|w| !w.is_empty()).collect())
 }
 
@@ -145,10 +146,9 @@ fn answer(hub: &Hub, cfg: &BotConfig, option: &str) -> Result<Value> {
         let names: Vec<String> = options.iter().map(option_name).collect();
         return Ok(json!({"error": "No such option.", "options": names}));
     };
-    // A card in a group belongs to the bot that asked.
-    let owner = crate::chat::work::card_actor(card);
+    // A card in a group belongs to the bot that asked; a side question's to the question.
     let option_id = pick["optionId"].as_str().map(str::to_owned);
-    hub.send_cmd(&owner, Cmd::Permission { entry_id: card.id.clone(), option_id })?;
+    crate::chat::side::cards::press(hub, card, option_id)?;
     Ok(json!({"answered": option_word(pick)}))
 }
 
@@ -217,6 +217,9 @@ mod tests {
         assert_eq!(picked("maybe"), None, "a blank name is in no answer");
         assert_eq!(picked("odd").as_deref(), Some("odd"), "an option with no words, by its id");
         assert_eq!(approval(&json!({"title": "Start", "options": options})).1, ["Allow once", "Deny"]);
+        let labeled =
+            json!({"title": "mcp__github__create_pull_request", "tool": {"title": "GitHub · Create pull request"}});
+        assert_eq!(approval(&labeled).0, "GitHub · Create pull request");
     }
 
     #[test]

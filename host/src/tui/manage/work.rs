@@ -614,12 +614,9 @@ pub(in crate::tui) mod tests {
         assert_eq!(acts(&DetailRow::Recent(&done), true), [Open, Drop]);
         assert_eq!(acts(&DetailRow::Recent(&failed), true), [Drop, Retry], "no thread took it: nothing to open");
         assert_eq!(acts(&DetailRow::Recent(&stopped), true), [Open, Drop, Retry]);
-        // Another bot's request isn't tried again (that bot has its answer); a routine's run is.
-        let asked = WorkTask { source: Some(Source::Request(None)), ..failed.clone() };
+        // A routine's run is tried again too.
         let run = WorkTask { source: Some(Source::Routine), ..failed.clone() };
-        assert_eq!(acts(&DetailRow::Recent(&asked), true), [Drop], "A isn't offered on a request");
         assert_eq!(acts(&DetailRow::Recent(&run), true), [Drop, Retry]);
-        assert_eq!(WorkAct::keys(&DetailRow::Recent(&asked), Offers { cut_in: true, usage_guard: true }), ["D Drop"]);
         // Only work the bot added gives way to a task that cuts in.
         let live = [
             WorkTask { id: "w".into(), ..working.clone() },
@@ -770,7 +767,7 @@ pub(in crate::tui) mod tests {
     async fn work_that_needs_you_without_a_thread_opens_at_its_own_card_and_its_keys_answer_it() {
         let mut app = test_app();
         bot_with(&mut app, &BOX);
-        let work = json!([{"id": "n", "title": "Fix login", "status": "needsYou", "thread": null},
+        let work = json!([{"id": "n", "title": "Fix login", "status": "needsYou", "thread": null, "card": {"id": "its"}},
             {"id": "w1", "title": "Fix login", "status": "working", "thread": "thread-w1"}]);
         app.on_msg(Msg::Event(json!({"type": "bot", "bot": {"id": "a", "name": "A", "work": work}})));
         let allow = json!([{"optionId": "ok", "name": "Allow", "kind": "allow_once"}]);
@@ -797,6 +794,8 @@ pub(in crate::tui) mod tests {
             {"id": "p", "title": "Plan login", "status": "needsYou", "thread": "thread-p", "kind": "plan",
                 "startCard": true, "seat": false},
             {"id": "d", "title": "Done", "status": "done", "thread": "thread-d"},
+            {"id": "o", "title": "Plan sync", "status": "done", "thread": "thread-o", "kind": "plan", "seat": false,
+                "planOpen": true},
         ]);
         app.on_msg(Msg::Event(json!({"type": "bot", "bot": {"id": "a", "name": "A", "work": work}})));
         app.selected = Some("a".into());
@@ -806,8 +805,10 @@ pub(in crate::tui) mod tests {
             .iter()
             .map(|s| format!("{} {}", s.title, s.rows.iter().map(DetailRow::id).collect::<Vec<_>>().join(" ")))
             .collect();
-        // A plan takes no seat: it lists after the seated threads while it works, and with the rest once it ended.
-        assert_eq!(listed, ["Threads w p", "Later f", "Routines r", "Recent old d"]);
+        // A plan takes no seat: it lists after the seated threads while it works or waits to be started (`o`), and
+        // with the rest once it ended (work started from it).
+        assert_eq!(listed, ["Threads w p o", "Later f", "Routines r", "Recent old d"]);
+        assert_eq!(app.bots["a"].work[4].line(), "Planning", "an open plan isn't done");
         assert!(app.bots["a"].work[2].start_card, "its start card waits");
         let offers = Offers::default();
         let plan = |id: &str| app.bots["a"].work.iter().find(|t| t.id == id).cloned().expect("a plan");

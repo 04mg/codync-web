@@ -1,5 +1,5 @@
 //! A member's chat in a group: another chat of the bot's, with the tools, rules and instructions of its own chat
-//! (`message_bot` aside: the room talks by @-mention), so the room never waits on the bot's own chat and the chat
+//! (`message_bot` aside, outside two bots' conversation: the room talks by @-mention), so the room never waits on the bot's own chat and the chat
 //! never waits on the room. One per (member, group), with its own actor, agent process and session, kept across room
 //! turns so it remembers the room, and started over after [`MAX_TURNS`] of them. It is a side row of the bot's
 //! (`BotConfig::is_group_chat`) outside its box: no task, no seat under `maxThreads`. The work it starts is the bot's
@@ -26,6 +26,11 @@ pub fn id(group: &str, member: &str) -> String {
     format!("{GROUP_CHAT_PREFIX}{group}.{member}")
 }
 
+/// The group a group chat's id names.
+pub fn group_id(chat: &str) -> Option<&str> {
+    chat.strip_prefix(GROUP_CHAT_PREFIX)?.split_once('.').map(|(group, _)| group)
+}
+
 /// The group `chat` (a member's group chat, `cfg`) answers in `lane`, the lane of its running room turn: its own
 /// group, still there with its member in it.
 pub fn group_of(hub: &Hub, cfg: &BotConfig, lane: &str) -> Option<FromGroup> {
@@ -39,15 +44,25 @@ pub fn answering(hub: &Hub, chat: &str) -> Option<FromGroup> {
     group_of(hub, &cfg, &hub.runtime(chat).lane?.chat)
 }
 
+/// Group `group`'s setup, when `group` is a group that is still there.
+pub fn group(store: &Store, group: &str) -> Option<BotConfig> {
+    store.bot(group).ok().flatten().filter(|row| !row.deleted && row.config.is_group()).map(|row| row.config)
+}
+
 /// Group `group` as it is now, when it is there with `bot` in it.
 pub fn live(hub: &Hub, group: &str, bot: &str) -> Option<FromGroup> {
-    let row = hub.store.bot(group).ok().flatten().filter(|row| !row.deleted && row.config.is_group())?;
-    row.config.members.iter().any(|m| m == bot).then_some(FromGroup { id: row.config.id, name: row.config.name })
+    let cfg = self::group(&hub.store, group)?;
+    cfg.members.iter().any(|m| m == bot).then_some(FromGroup { id: cfg.id, name: cfg.name })
 }
 
 /// Whether `bot` is a member of group `group`, which is still there.
+pub fn has_member(store: &Store, group: &str, bot: &str) -> bool {
+    self::group(store, group).is_some_and(|cfg| cfg.members.iter().any(|m| m == bot))
+}
+
+/// [`has_member`], from the hub.
 pub fn member_of(hub: &Hub, group: &str, bot: &str) -> bool {
-    live(hub, group, bot).is_some()
+    has_member(&hub.store, group, bot)
 }
 
 pub(super) fn turns_key(chat: &str) -> String {

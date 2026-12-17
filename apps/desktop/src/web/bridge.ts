@@ -30,6 +30,7 @@ const updates: UpdateState = {
 const attended = () => document.visibilityState === 'visible'
 
 export async function installBridge() {
+  const pdfUrls = new Map<string, string>()
   installAppearance()
   installShortcuts()
   const account = new WebAccount()
@@ -84,7 +85,7 @@ export async function installBridge() {
       onPresence: none,
     },
     // Alerts reach the browser through its own tab notifications (`browser.notifications`).
-    notifications: { supported: false, enabled: async () => false, setEnabled: async () => false, show() {} },
+    notifications: { supported: false, level: async () => 'off' as const, setLevel: async () => 'off' as const, show() {} },
     account: {
       state: async (): Promise<AccountState> => account.state,
       onChange: (cb) => account.onChange(cb),
@@ -136,6 +137,20 @@ export async function installBridge() {
     },
     updates: { state: async () => updates, onChange: none, check() {}, install() {}, setAutoCheck() {}, setAutoDownload() {} },
     artifacts,
+    previews: {
+      async show(id, bytes) {
+        const previous = pdfUrls.get(id)
+        if (previous) URL.revokeObjectURL(previous)
+        const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }))
+        pdfUrls.set(id, url)
+        return url
+      },
+      async hide(id) {
+        const url = pdfUrls.get(id)
+        if (url) URL.revokeObjectURL(url)
+        pdfUrls.delete(id)
+      },
+    },
     files,
     app: {
       attended: async () => attended(),

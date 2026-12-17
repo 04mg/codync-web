@@ -4,10 +4,10 @@
 mod activity;
 mod analytics;
 mod avatar;
-mod bot_chat;
 mod buffer;
 mod chat;
 pub(super) mod computer_access;
+mod connector;
 mod dev_servers;
 mod fallbacks;
 mod forms;
@@ -45,6 +45,7 @@ pub(super) use chat::composer_lines;
 pub(super) use fallbacks::{rest_note, step_item, step_label};
 #[cfg(test)]
 pub(in crate::tui) use fallbacks::{rest_phrase, using_phrase};
+pub(super) use forms::compaction_label;
 pub(super) use lead_agent::lead_agent_scroll_max;
 pub(super) use overlay::{field_line, input_line};
 pub(super) use style::theme;
@@ -207,7 +208,7 @@ fn status_line(buf: &mut Buffer, r: Rect, app: &mut App) {
 }
 
 /// The status line's keys outside typing: `E` for the page of every bot's work, with how many tasks are worked on,
-/// only while some bot has a live or waiting task.
+/// only while some bot has work (`App::any_work`: a live or waiting task, or an open plan).
 fn nav_hint(app: &App) -> String {
     if !app.any_work() {
         return "? keys".into();

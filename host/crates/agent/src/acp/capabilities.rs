@@ -54,9 +54,15 @@ impl Capabilities {
         }
     }
 
-    /// How a session it isn't holding opens again, when it can: `load` first.
+    /// How a session it isn't holding opens again, when it can: `load` first, except on `agy acp`, which resumes
+    /// rather than replay the whole conversation (docs/upstream-agents/antigravity.md).
     pub fn reopen(&self) -> Option<Reopen> {
-        if self.load { Some(Reopen::Load) } else { self.resume.then_some(Reopen::Resume) }
+        let resume_first = self.name.as_deref() == Some(crate::backends::antigravity::SERVER_NAME);
+        match (self.load, self.resume) {
+            (true, true) if resume_first => Some(Reopen::Resume),
+            (true, _) => Some(Reopen::Load),
+            (false, resume) => resume.then_some(Reopen::Resume),
+        }
     }
 
     /// An OpenCode older than 2 retries a model call its provider refused forever (a used-up free quota, a bad key), so
@@ -71,6 +77,12 @@ impl Capabilities {
         self.is_opencode() && !self.never_ends_refused_turns()
     }
 
+    /// Kilo stops a turn cancelled before its first word, but may answer its prompt only a minute later
+    /// ([`Acp::end_late_stop`](super::Acp::end_late_stop)).
+    pub fn answers_early_stops_late(&self) -> bool {
+        self.name.as_deref() == Some("Kilo")
+    }
+
     fn is_opencode(&self) -> bool {
         self.name.as_deref() == Some("OpenCode")
     }
@@ -78,7 +90,8 @@ impl Capabilities {
 
 /// Whether `method` opens a session.
 pub fn opens_session(method: &str) -> bool {
-    method == "session/new" || [Reopen::Load, Reopen::Resume].iter().any(|r| r.method() == method)
+    matches!(method, "session/new" | "session/fork")
+        || [Reopen::Load, Reopen::Resume].iter().any(|r| r.method() == method)
 }
 
 /// How a session reopens.
@@ -147,6 +160,7 @@ mod tests {
         assert!(!opencode("dev").never_ends_refused_turns());
         let kilo = Capabilities::from_initialize(&json!({"agentInfo": {"name": "Kilo", "version": "1.0.0"}}));
         assert!(!kilo.never_ends_refused_turns());
+        assert!(kilo.answers_early_stops_late() && !opencode("2.2.6").answers_early_stops_late());
         assert!(!Capabilities::from_initialize(&json!({})).never_ends_refused_turns());
         assert!(opencode("2.2.6").drops_servers() && !opencode("1.19.5").drops_servers() && !kilo.drops_servers());
     }
@@ -159,6 +173,16 @@ mod tests {
         let caps = Capabilities::from_initialize(&resume);
         assert_eq!((caps.reopen(), caps.fork, caps.close), (Some(Reopen::Resume), true, false));
         assert_eq!(Capabilities::from_initialize(&json!({})).reopen(), None);
+        let caps = |name: &str| {
+            json!({"agentInfo": {"name": name},
+            "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"resume": {}}}})
+        };
+        assert_eq!(Capabilities::from_initialize(&caps("Antigravity ACP Server")).reopen(), Some(Reopen::Resume));
+        assert_eq!(
+            Capabilities::from_initialize(&caps("antigravity-acp")).reopen(),
+            Some(Reopen::Load),
+            "the registry build"
+        );
     }
 
     #[test]

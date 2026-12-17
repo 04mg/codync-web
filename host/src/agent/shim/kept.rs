@@ -45,6 +45,10 @@ pub(crate) struct Kept {
     pub plan_entry: Option<String>,
     pub sent: Vec<String>,
     pub last_text: Option<String>,
+    /// The text entries the attempt streamed this turn, oldest first (`Actor::turn_notes`): a takeover quotes the
+    /// last of them.
+    #[serde(default)]
+    pub turn_notes: Vec<String>,
     /// The opening of what the agent streamed this turn (`Actor::agent_text`): a limit notice there makes the turn's
     /// refusal a usage limit, also once this turn is taken over.
     #[serde(default)]
@@ -56,6 +60,23 @@ pub(crate) struct Kept {
     /// What the agent reported running in the background (a command, a monitor), which it still runs.
     #[serde(default)]
     pub background: Vec<crate::hub::BackgroundTask>,
+    /// The session's modes as the agent listed them, whether the bot's mode was set on it, and its Fast mode option:
+    /// the agent lists them only as a session opens, so the next host holds them as this one did. A record without
+    /// them (an older host's) leaves the session's modes unread (`Conn::modes_unread`).
+    #[serde(default)]
+    pub modes: Option<codync_agent::modes::Modes>,
+    #[serde(default)]
+    pub mode_set: bool,
+    /// The bot's mode `mode_set` was true of: a bot the next host starts in another mode (a change that didn't reach
+    /// this actor, `chat::work::align_threads`) gets that one set on the session before its next turn.
+    #[serde(default)]
+    pub bot_mode: Option<String>,
+    #[serde(default)]
+    pub fast_option: Option<Value>,
+    /// The cards the agent's own requests left waiting (permission requests, questions): the shim sends those requests
+    /// again to the next host, which makes new cards, so once it takes the agent over it marks these asked again.
+    #[serde(default)]
+    pub cards: Vec<String>,
 }
 
 /// The text or thought the agent was streaming into an entry, which its next chunk goes on.
@@ -93,8 +114,6 @@ pub(crate) enum Unkept {
     ShimGone,
     /// No actor took it in time (the bot was deleted meanwhile).
     Unclaimed,
-    /// A routine run cut off by the restart is resumed instead.
-    Routine,
     /// The bot's actor resumes no turn.
     NotResumed,
     /// The host couldn't save the record as it stopped.
@@ -103,6 +122,9 @@ pub(crate) enum Unkept {
     Unreadable,
     /// The host stopped while the agent ran without a shim (one didn't start), so the agent stopped with it.
     Unshimmed,
+    /// A plan thread's agent: it runs only as this host starts it, in the OS sandbox (one an older host kept may not
+    /// have been).
+    PlanThread,
     /// The host stopped while something tied the agent to it, so the agent stopped with it.
     Tied(Tie),
 }
@@ -112,18 +134,20 @@ pub(crate) enum Unkept {
 pub(crate) enum Tie {
     /// A cloud computer's keeper grants, which end with the host.
     Grants,
-    /// A turn the next host wouldn't resume (a request from another bot, a group's, a routine's or a workflow's).
+    /// A turn the next host wouldn't resume (a group's, a workflow step's, one under a network rule's ceiling).
     NotResumable,
     /// A card or question waiting on the user.
     Card,
-    /// Another bot's request, a group or routine turn, or a workflow step it answers.
+    /// A group turn or a workflow step it answers.
     Request,
+    /// A network rule's ceiling over the work an idle agent goes on with.
+    Ceiling,
     Compaction,
     /// A turn the agent began by itself, which no prompt answer ends.
     AgentTurn,
     /// A steer whose answer the turn's end waits for.
     Steer,
-    /// A stop the agent hasn't answered yet.
+    /// A stop the agent hasn't answered yet (mid-turn: one the user asked for, which the next host would forget).
     Cancel,
     /// A switch or restart it is due for (another agent, model or folder, a stale process, a spent session).
     Restart,
@@ -135,6 +159,9 @@ pub(crate) enum Tie {
     NoTask,
     /// The shim refused to let it go, or its answer arrived as it detached.
     Detach,
+    /// A plan thread's agent in the OS sandbox: the next host can't tell it was, nor put back what it changed in the
+    /// locked files (Linux).
+    Sandbox,
 }
 
 impl Tie {
@@ -144,6 +171,7 @@ impl Tie {
             Self::NotResumable => "not_resumable",
             Self::Card => "card",
             Self::Request => "request",
+            Self::Ceiling => "ceiling",
             Self::Compaction => "compaction",
             Self::AgentTurn => "agent_turn",
             Self::Steer => "steer",
@@ -153,6 +181,7 @@ impl Tie {
             Self::NoSession => "no_session",
             Self::NoTask => "no_task",
             Self::Detach => "detach",
+            Self::Sandbox => "sandbox",
         }
     }
 }
@@ -190,11 +219,11 @@ impl Unkept {
             Self::NoMark => "no_mark",
             Self::ShimGone => "shim_gone",
             Self::Unclaimed => "unclaimed",
-            Self::Routine => "routine",
             Self::NotResumed => "not_resumed",
             Self::NotSaved => "not_saved",
             Self::Unreadable => "unreadable",
             Self::Unshimmed => "unshimmed",
+            Self::PlanThread => "plan_thread",
             Self::Tied(tie) => tie.name(),
         }
     }
@@ -294,11 +323,17 @@ mod tests {
             plan_entry: None,
             sent: Vec::new(),
             last_text: None,
+            turn_notes: Vec::new(),
             agent_text: String::new(),
             seg: None,
             message: None,
             renamed: None,
             background: Vec::new(),
+            modes: None,
+            mode_set: false,
+            bot_mode: None,
+            fast_option: None,
+            cards: vec!["card-1".into()],
         }
     }
 
@@ -307,6 +342,7 @@ mod tests {
         let saved = serde_json::to_string(&kept(Some("work"))).unwrap();
         let read: Kept = serde_json::from_str(&saved).unwrap();
         assert_eq!(read.profile.as_deref(), Some("work"));
+        assert_eq!(read.cards, ["card-1"], "the cards to mark asked again");
     }
 
     #[test]

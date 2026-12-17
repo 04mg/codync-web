@@ -40,6 +40,11 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     public var threadAgent: BotFallback?
     /// With Thread settings on, the threads' fallbacks. Nil from an older host: no Thread settings there.
     public var threadFallbacks: [BotFallback]?
+    /// With Thread settings on, the threads' permissions (a mode id), Fast mode and compaction; nil: the chat's (Fast
+    /// mode only on the chat's agent), and from an older host.
+    public var threadMode: String?
+    public var threadFastMode: Bool?
+    public var threadCompaction: CompactionThreshold?
     public var pinned: Bool
     /// The computer's lead bot: the host makes the first, and the user may pick another (`setLead`) or delete it.
     /// Placed in the list like any bot, never hidden, and the one a call or shortcut that names no bot talks to.
@@ -49,7 +54,11 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     /// The user's section in the roster ("Work"); nil in none.
     public var section: String?
     public var hidden: Bool
+    /// A group that is a conversation between two bots, opened from a bot's chat: in no list of bots. Nil for any other.
+    public var conversation: Conversation?
     public var notify: Bool?
+    /// Its own notification level over each device's; nil follows them.
+    public var notificationLevel: NotificationLevel?
     /// Installed connector / skill ids this bot uses (see `Market.swift`).
     public var connectors: [String]
     public var skills: [String]
@@ -70,6 +79,22 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     /// The harness keeps one memory for all its sessions that Codync can't turn off (Hermes Agent, Gemini CLI):
     /// every bot on it shares it. Nil from an older host.
     public var harnessMemoryShared: Bool?
+    /// Codync's own memory is on; off only beside the harness's own (`harnessMemory`). Nil from an older host.
+    public var codyncMemory: Bool?
+    /// The bot remembers things about the user as a person, not only the work. Nil from an older host.
+    public var rememberPerson: Bool?
+    /// The bot keeps what the user says about themselves, as its switch and its memories make it (only in the memory all
+    /// bots share, unless its harness's own is its only memory): the line under the switch. Nil from an older host.
+    public var rememberingPerson: Bool?
+    /// Dreaming's own agent, login and model; nil: the bot's own agent, on the model `dreamModelRule` picks.
+    public var dreamAgent: BotFallback?
+    /// Which model of the bot's agent dreaming runs on; nil from an older host.
+    public var dreamModelRule: DreamModelRule?
+    /// The model dreaming runs on for each agent id under Per agent.
+    public var dreamModels: [String: String]?
+    /// Quiet minutes before dreaming runs, and messages it reads a run; nil is the host's default (20, 15).
+    public var dreamIdleMinutes: Int?
+    public var dreamBatch: Int?
     /// When Codync summarizes its chat ahead of time. Nil where it doesn't (an agent it can't ask, a group, an
     /// older host): no setting to show.
     public var compaction: CompactionThreshold?
@@ -100,6 +125,9 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     public var resting: [AgentRest] = []
     /// The `/` commands of the agent it runs on now. Empty from an older host, and for a group.
     public var agentCommands: [AgentCommand] = []
+    /// Why side questions (`/side`) don't run for it on this computer (no OS sandbox holds its agent); nil where they
+    /// do, and from an older host.
+    public var sideUnavailable: String?
     /// What it keeps running on the computer. Empty from an older host, and for a group.
     public var devServers: [DevServer] = []
     /// Its box (`WorkTask.swift`): live and waiting tasks, then the ones ended in the last day. Empty from an
@@ -147,6 +175,9 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     }
     /// Whether the computer has git. Nil from an older host: it reads as installed.
     public var gitInstalled: Bool?
+    /// Why its chat opens no plan thread here (the OS sandbox can't hold its agent there): its Plan items show it
+    /// instead. Nil where plans open, and from an older host.
+    public var planUnavailable: PlanUnavailable?
     /// How it stands outside its chat (`Bot.Outside`). Nil from an older host: the chat's own status.
     public var outside: Outside?
     public var unread: Int
@@ -161,6 +192,7 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     public var lastAt: Int64
 
     public var isGroup: Bool { kind == "group" }
+    public var isConversation: Bool { conversation != nil }
     /// Counted and listed by the widgets and the Control Center control: a group room isn't a bot.
     public var showsInWidgets: Bool { !hidden && !isGroup }
     public var isWorking: Bool { status == "working" || status == "needsYou" }
@@ -181,10 +213,55 @@ public struct Bot: Codable, Identifiable, Hashable, Sendable {
     }
     /// Its band in the list: pinned bots, then the rest. Dragging stays inside a band.
     public var band: Int { pinned ? 0 : 1 }
+    /// `rememberingPerson`, or the switch from an older host that doesn't say.
+    public var remembersPerson: Bool { rememberingPerson ?? rememberPerson ?? true }
     /// Where it works, as a list shows it: its default project's name, else its own folder, or (an older host) its
     /// project folder's name.
     public var folderName: String {
         projects?.first?.folderName ?? (managedWorkspace ? L10n.tr("Own folder") : (cwd as NSString).lastPathComponent)
+    }
+}
+
+public extension Bot {
+    struct Conversation: Codable, Hashable, Sendable {
+        /// The other side when it isn't a bot of this computer (another computer's bot, a coding agent session).
+        public var peer: Peer?
+
+        public init(peer: Peer? = nil) { self.peer = peer }
+    }
+
+    struct Peer: Codable, Hashable, Sendable {
+        public var id: String
+        public var name: String
+
+        public init(id: String, name: String) {
+            self.id = id
+            self.name = name
+        }
+    }
+}
+
+/// Which model of the bot's own agent dreaming runs on: the bot's, the agent's cheapest, or one per agent.
+public enum DreamModelRule: String, Codable, Hashable, Sendable, CaseIterable {
+    case same, cheapest, perAgent
+}
+
+/// Dreaming's agent as an edit sends it: the bot's own (`null` on the wire), or one the user picked.
+public enum DreamAgent: Codable, Hashable, Sendable {
+    case followsBot
+    case fixed(BotFallback)
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        self = c.decodeNil() ? .followsBot : .fixed(try c.decode(BotFallback.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .followsBot: try c.encodeNil()
+        case .fixed(let step): try c.encode(step)
+        }
     }
 }
 
@@ -222,12 +299,17 @@ extension Bot {
             threadAgent = nil
             threadFallbacks = nil
         }
+        threadMode = (try? c.decodeIfPresent(String.self, forKey: .threadMode)).flatMap { $0 }
+        threadFastMode = (try? c.decodeIfPresent(Bool.self, forKey: .threadFastMode)).flatMap { $0 }
+        threadCompaction = (try? c.decodeIfPresent(CompactionThreshold.self, forKey: .threadCompaction)).flatMap { $0 }
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
         lead = try c.decodeIfPresent(Bool.self, forKey: .lead) ?? false
         position = try c.decodeIfPresent(Int.self, forKey: .position) ?? 0
         section = try c.decodeIfPresent(String.self, forKey: .section)
         hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        conversation = try? c.decodeIfPresent(Conversation.self, forKey: .conversation)
         notify = try c.decodeIfPresent(Bool.self, forKey: .notify)
+        notificationLevel = try c.decodeIfPresent(NotificationLevel.self, forKey: .notificationLevel)
         connectors = try c.decodeIfPresent([String].self, forKey: .connectors) ?? []
         skills = try c.decodeIfPresent([String].self, forKey: .skills) ?? []
         computer = try c.decodeIfPresent(Bool.self, forKey: .computer) ?? false
@@ -238,6 +320,14 @@ extension Bot {
         sharedMemory = try c.decodeIfPresent(Bool.self, forKey: .sharedMemory)
         harnessMemory = try c.decodeIfPresent(Bool.self, forKey: .harnessMemory)
         harnessMemoryShared = try c.decodeIfPresent(Bool.self, forKey: .harnessMemoryShared)
+        codyncMemory = try? c.decodeIfPresent(Bool.self, forKey: .codyncMemory)
+        rememberPerson = try? c.decodeIfPresent(Bool.self, forKey: .rememberPerson)
+        rememberingPerson = try? c.decodeIfPresent(Bool.self, forKey: .rememberingPerson)
+        dreamAgent = try? c.decodeIfPresent(BotFallback.self, forKey: .dreamAgent)
+        dreamModelRule = (try? c.decodeIfPresent(String.self, forKey: .dreamModelRule)).flatMap { $0 }.map { DreamModelRule(rawValue: $0) ?? .cheapest }
+        dreamModels = try? c.decodeIfPresent([String: String].self, forKey: .dreamModels)
+        dreamIdleMinutes = try? c.decodeIfPresent(Int.self, forKey: .dreamIdleMinutes)
+        dreamBatch = try? c.decodeIfPresent(Int.self, forKey: .dreamBatch)
         compaction = try c.decodeIfPresent(CompactionThreshold.self, forKey: .compaction)
         compactionTokens = try? c.decodeIfPresent(TokenRange.self, forKey: .compactionTokens)
         agentCompactSize = try? c.decodeIfPresent(Int.self, forKey: .agentCompactSize)
@@ -253,6 +343,7 @@ extension Bot {
         agentStep = try? c.decodeIfPresent(AgentStep.self, forKey: .agentStep)
         resting = (try? c.decodeIfPresent([AgentRest].self, forKey: .resting)) ?? []
         agentCommands = (try? c.decodeIfPresent([AgentCommand].self, forKey: .agentCommands)) ?? []
+        sideUnavailable = try? c.decodeIfPresent(String.self, forKey: .sideUnavailable)
         devServers = (try? c.decodeIfPresent([DevServer].self, forKey: .devServers)) ?? []
         work = (try? c.decodeIfPresent(WorkList.self, forKey: .work))?.tasks ?? []
         // Null is no ceiling; no field, a host before the box.
@@ -274,6 +365,8 @@ extension Bot {
         sharedFolders = try? c.decodeIfPresent([String: [String]].self, forKey: .sharedFolders)
         projectSettings = try? c.decodeIfPresent(ProjectSettings.self, forKey: .projectSettings)
         gitInstalled = try? c.decodeIfPresent(Bool.self, forKey: .gitInstalled)
+        // One this app can't read (no text) offers plans as before: the host still refuses one with its notice.
+        planUnavailable = (try? c.decodeIfPresent(PlanUnavailable.self, forKey: .planUnavailable)).flatMap { $0 }
         outside = try? c.decodeIfPresent(Outside.self, forKey: .outside)
         unread = try c.decodeIfPresent(Int.self, forKey: .unread) ?? 0
         waiting = try c.decodeIfPresent(Int.self, forKey: .waiting) ?? 0

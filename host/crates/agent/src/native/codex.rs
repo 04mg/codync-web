@@ -10,12 +10,16 @@
 pub mod agent;
 mod config;
 mod input;
+mod question;
 mod session;
 
 use super::{Record, status_update, text};
 use crate::events::{Compaction, Event, ToolCall, ToolContent, TurnEnd, TurnOutcome, Usage};
 use serde_json::Value;
 use std::collections::HashSet;
+
+/// The environment variable Codync's Codex adapter reads its config from (a JSON object), as `config` overrides.
+pub const CODEX_CONFIG: &str = "CODEX_CONFIG";
 
 /// Reads one app-server connection's lines in order.
 #[derive(Debug, Default)]
@@ -130,9 +134,16 @@ fn started(item: &Value) -> Option<Event> {
         status: Some("in_progress".to_owned()),
         content: file_diffs(item),
         locations: file_locations(item),
-        input: Some(item.clone()),
+        input: arguments(item),
         ..ToolCall::default()
     })))
+}
+
+/// A tool call's arguments: an MCP or dynamic tool's own; other items carry none (their title says what they do).
+fn arguments(item: &Value) -> Option<Value> {
+    matches!(item["type"].as_str(), Some("mcpToolCall" | "dynamicToolCall"))
+        .then(|| item["arguments"].clone())
+        .filter(|a| !a.is_null())
 }
 
 /// A tool item's end: its status and what it produced.
@@ -291,4 +302,28 @@ fn codex_kind(info: &Value) -> Option<String> {
         kind.push(c.to_ascii_lowercase());
     }
     Some(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn started_call(item: &Value) -> ToolCall {
+        match started(item) {
+            Some(Event::ToolStarted(call)) => *call,
+            other => panic!("not a tool call: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_mcp_call_carries_its_arguments_and_a_command_none() {
+        let mcp = json!({"id": "1", "type": "mcpToolCall", "server": "chat", "tool": "add_task",
+            "status": "inProgress", "arguments": {"title": "Fix login"}});
+        let call = started_call(&mcp);
+        assert_eq!(call.title.as_deref(), Some("chat.add_task"));
+        assert_eq!(call.input, Some(json!({"title": "Fix login"})));
+        let command = json!({"id": "2", "type": "commandExecution", "command": "ls", "cwd": "/tmp"});
+        assert_eq!(started_call(&command).input, None);
+    }
 }

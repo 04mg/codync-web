@@ -62,7 +62,7 @@ private fun AppStore.moveSections(ids: List<String>, section: String?, method: S
 private fun AppStore.showSectionMoves() = mutableState.update { it.copy(bots = withSeenThreads(withMoves(mirrorBots, pendingSectionMoves), seenThreads)) }
 
 fun AppStore.saveBot(draft: BotDraft, onSaved: () -> Unit) = action("editor") {
-    val result = callHost(if (draft.id == null) "createBot" else "updateBot", draft.body())
+    val result = callHost(if (draft.id == null) "createBot" else "updateBot", draft.body(saved(draft)))
     val bot = HostClient.decode(result.jsonObject.getValue("bot").jsonObject)
     withContext(Dispatchers.IO) { requireNotNull(database).receive(bot) }
     refresh()
@@ -71,10 +71,13 @@ fun AppStore.saveBot(draft: BotDraft, onSaved: () -> Unit) = action("editor") {
     onSaved()
 }
 
+/** The bot [draft] edits as the host has it; null for a new one. */
+private fun AppStore.saved(draft: BotDraft): Bot? = draft.id?.let { id -> state.value.bots.firstOrNull { it.id == id } }
+
 /** A saved bot's settings from its details, saved as they're edited; [done] gets the error, or null once it took. */
 fun AppStore.saveSettings(draft: BotDraft, done: (String?) -> Unit) = action("settings:" + draft.id) {
     try {
-        receiveReply(callHost("updateBot", draft.body()))
+        receiveReply(callHost("updateBot", draft.body(saved(draft))))
         done(null)
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (error: Exception) { done(error.message ?: "Couldn't save the changes.") }
@@ -213,12 +216,18 @@ internal suspend fun AppStore.hostQuery(method: String, payload: JsonObject, tim
 }
 /**
  * [loginProfile]: the login profile to list them for; null for the default login. The computer answers with the list it
- * kept when it has one; [refresh] waits for a new one. The answer is kept in [AppState.modelLists] too.
+ * kept when it has one; [refresh] waits for a new one. [botId] asks for the permission modes of one saved bot
+ * (Antigravity's Turbo), which the computer only offers where that bot is eligible. A reply with that mode is not
+ * kept in [AppState.modelLists]: those lists belong to an agent login, not a bot. An older host's shared reply still is.
  */
-suspend fun AppStore.agentModels(backend: String, loginProfile: String?, refresh: Boolean = false): AgentModels {
-    val request = body("backend" to backend, "loginProfile" to loginProfile).let { if (refresh) JsonObject(it + ("refresh" to JsonPrimitive(true))) else it }
+suspend fun AppStore.agentModels(backend: String, loginProfile: String?, refresh: Boolean = false, botId: String? = null): AgentModels {
+    val request = body("backend" to backend, "loginProfile" to loginProfile, "botId" to botId)
+        .let { if (refresh) JsonObject(it + ("refresh" to JsonPrimitive(true))) else it }
     val models = WireJson.decodeFromJsonElement<AgentModels>(hostQuery("agentModels", request, timeoutMillis = 300_000))
-    keepModels(backend, loginProfile, models)
+    // A host before bot-scoped lists ignores `botId`; its answer is the shared list and belongs in the cache. Only
+    // Antigravity's has Turbo, under the id of a mode that never asks; another agent's bot-scoped list is its shared one.
+    val turbo = backend == "antigravity" && models.modes?.any { it.id == "bypassPermissions" } == true
+    if (botId == null || !turbo) keepModels(backend, loginProfile, models)
     return models
 }
 /** The `models` events: a list the computer read that differs from the one it kept. */
@@ -295,14 +304,10 @@ internal fun autoOrder(hello: JsonObject?): Boolean? = hello?.get("autoOrder")?.
 /** The user's name for this computer, empty for its hostname (iOS `setComputerName`); its `name` event shows it. */
 internal fun AppStore.setComputerName(name: String) = command("setComputerName", buildJsonObject { put("name", name) }, "computerName")
 
-/** The first host the user names (`setComputerName`). */
-private const val COMPUTER_NAME_HOST = "2.50.0"
-
-/** Whether the user names this computer here, on a host that takes it: a cloud computer is named in Codync Cloud (iOS `canRename`). */
+/** Whether the user names this computer here: a cloud computer is named in Codync Cloud (iOS `canRename`). */
 internal fun canRename(state: AppState): Boolean {
     val hello = state.hello ?: return false
-    return state.connection is LinkState.Ready && hello.text("device") != "cloud" &&
-        hello.text("version")?.let { !AppVersion.isBelow(it, COMPUTER_NAME_HOST) } == true
+    return state.hostSupported && state.connection is LinkState.Ready && hello.text("device") != "cloud"
 }
 
 /** Turns automatic roster order on or off, shown at once and put back if the computer refuses (iOS `setAutoOrder`). */
@@ -397,6 +402,11 @@ internal fun AppState.heardThreadKeepDays(days: Int): AppState = withThreadKeepD
 /** Whether the bot's harness keeps its own memory on beside Codync's (iOS `setHarnessMemory`). */
 internal fun AppStore.setHarnessMemory(bot: Bot, on: Boolean) =
     command("updateBot", buildJsonObject { put("id", bot.id); put("harnessMemory", on) }, "memory:" + bot.id)
+
+/** One of the bot's memory settings (iOS `setMemorySetting`): `codyncMemory`, `rememberPerson`, `dreamAgent` (null: the
+ * bot's own), `dreamModelRule`, `dreamModels` (the whole map), `dreamIdleMinutes` or `dreamBatch`. */
+internal fun AppStore.setMemorySetting(bot: Bot, key: String, value: JsonElement) =
+    command("updateBot", buildJsonObject { put("id", bot.id); put(key, value) }, "memory:" + bot.id)
 
 /** Whether the bot uses what all the user's bots share (iOS `setSharedMemory`). */
 internal fun AppStore.setSharedMemory(bot: Bot, shared: Boolean) =

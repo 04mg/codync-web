@@ -150,7 +150,11 @@ pub(super) fn chosen_line(out: &mut Built, e: &Entry) {
     let t = theme();
     let question = e.data["question"].as_str().unwrap_or_default();
     let (g, gs, what) = match (Status::of(&e.data), e.data["selected"].as_str()) {
+        (Some(Status::Answered), Some(chosen)) if e.data["forUser"].is_object() => {
+            ("✓", t.green, format!("{chosen} · {}", tr("Answered for you")))
+        }
         (Some(Status::Answered), Some(chosen)) => ("✓", t.green, chosen.to_owned()),
+        _ if e.data["askedAgain"] == true => ("·", t.dim, tr("Asked again below").into_owned()),
         _ => ("·", t.dim, tr("No answer — the bot moved on").into_owned()),
     };
     out.lines.push(Line::from(vec![
@@ -168,6 +172,11 @@ pub(super) fn background_line(e: &Entry) -> Option<String> {
     Some(format!("{} · {thread}", tr("Work")))
 }
 
+/// What a tool call or approval is shown as: its label's sentence, else the agent's own title.
+pub(super) fn tool_title(data: &serde_json::Value) -> Option<&str> {
+    data["tool"]["title"].as_str().or_else(|| data["title"].as_str())
+}
+
 pub(super) fn permission_card(out: &mut Built, app: &App, e: &Entry, b: &Bot, width: usize) {
     let t = theme();
     let home = app.home.as_str();
@@ -175,10 +184,10 @@ pub(super) fn permission_card(out: &mut Built, app: &App, e: &Entry, b: &Bot, wi
     let answering = app.answering.get(&e.id);
     let bw = width.saturating_sub(1).max(20);
     let inner = bw.saturating_sub(4);
-    let title = e.data["title"].as_str().unwrap_or("Use a tool");
+    let title = tr(tool_title(&e.data).unwrap_or("Use a tool"));
     let template = tr("{name} wants to: {title}");
     let room = inner.saturating_sub(w(&fill(&template, &[("name", &b.name), ("title", "")])) + 4);
-    let head = format!(" ◆ {} ", fill(&template, &[("name", &b.name), ("title", &truncate(title, room))]));
+    let head = format!(" ◆ {} ", fill(&template, &[("name", &b.name), ("title", &truncate(&title, room))]));
     card_head(out, &head, bw);
     if let Some(from) = background_line(e) {
         card_row(out, vec![Span::styled(truncate(&from, inner), t.dim)], inner);
@@ -258,7 +267,7 @@ pub(super) fn permission_card(out: &mut Built, app: &App, e: &Entry, b: &Bot, wi
 
 pub(super) fn decided_line(out: &mut Built, e: &Entry) {
     let t = theme();
-    let title = e.data["title"].as_str().unwrap_or("Use a tool");
+    let title = tr(tool_title(&e.data).unwrap_or("Use a tool"));
     let sel = e.data["selected"].as_str();
     let chosen = sel.and_then(|s| e.options().into_iter().find(|o| o.0 == s));
     let (g, gs, what) = match (e.data["status"].as_str(), chosen) {
@@ -266,6 +275,8 @@ pub(super) fn decided_line(out: &mut Built, e: &Entry) {
             ("✓", t.green, outcome_label(&name, &kind))
         }
         (Some("answered"), Some((_, name, kind))) => ("×", t.red, outcome_label(&name, &kind)),
+        // The last host's card, whose request the agent sent again to this one: its new card is below.
+        (Some("expired"), _) if e.data["askedAgain"] == true => ("·", t.dim, tr("Asked again below").into_owned()),
         (Some("expired"), _) => ("·", t.dim, tr("Expired — the agent moved on").into_owned()),
         _ => ("·", t.dim, tr("Cancelled").into_owned()),
     };
@@ -288,6 +299,46 @@ mod tests {
         assert_eq!(keys, ["y", "a", "n", "4"]);
     }
 
+    #[test]
+    fn a_card_answered_for_the_user_says_so() {
+        use serde_json::json;
+        let line = |more: serde_json::Value| {
+            let mut data = json!({"decision": true, "status": "answered", "question": "Pick one", "selected": "B"});
+            data.as_object_mut().expect("an object").extend(more.as_object().cloned().unwrap_or_default());
+            let entry = json!({"id": "d", "botId": "a", "seq": 1, "kind": "notice", "data": data});
+            let (_, e) = Entry::parse(&entry).expect("an entry parses");
+            let mut out = Built::default();
+            chosen_line(&mut out, &e);
+            out.lines[0].to_string()
+        };
+        assert!(line(json!({"forUser": {"message": "m1"}})).contains("B · Answered for you"));
+        assert!(!line(json!({})).contains("Answered for you"));
+    }
+
+    /// The last host's card, whose request the agent sent again after a restart, points to its new card.
+    #[test]
+    fn a_card_asked_again_after_a_restart_says_so() {
+        use serde_json::json;
+        let line = |kind: &str, data: serde_json::Value| {
+            let entry = json!({"id": "p", "botId": "a", "seq": 1, "kind": kind, "data": data});
+            let (_, e) = Entry::parse(&entry).expect("an entry parses");
+            let mut out = Built::default();
+            if kind == "permission" {
+                decided_line(&mut out, &e);
+            } else {
+                chosen_line(&mut out, &e);
+            }
+            out.lines[0].to_string()
+        };
+        let again = tr("Asked again below");
+        let permission =
+            |more: bool| json!({"status": "expired", "title": "Run it", "options": [], "askedAgain": more});
+        assert!(line("permission", permission(true)).contains(&*again));
+        assert!(!line("permission", permission(false)).contains(&*again));
+        let question = json!({"decision": true, "status": "expired", "question": "Which?", "askedAgain": true});
+        assert!(line("notice", question).contains(&*again));
+    }
+
     #[tokio::test]
     async fn a_threads_card_says_it_comes_from_the_background() {
         use serde_json::json;
@@ -306,6 +357,9 @@ mod tests {
         assert_eq!(thread.len(), own.len() + 1);
         assert!(thread[1].contains("Work · Fix login"), "{thread:?}");
         assert!(!own.iter().any(|l| l.contains("Work")));
+        let labeled = card(json!({"status": "pending", "title": "github-create_pull_request: create_pull_request",
+            "options": [], "tool": {"title": "GitHub · Create pull request"}}));
+        assert!(labeled[0].contains("GitHub · Create pull request"), "{labeled:?}");
     }
 
     #[tokio::test]

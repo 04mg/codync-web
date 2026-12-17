@@ -210,15 +210,17 @@ pub enum Via {
     Text,
     /// The user's own words, typed instead of an option.
     Custom,
+    /// The bot's chat, on the user's word in their message (`answer_thread`'s `forUser`).
+    ForUser,
 }
 
 impl Via {
-    /// Records the answer, content-free.
-    pub fn capture(self, hub: &Hub) {
+    /// Records the answer, content-free; `chat`: where it was given (`BotConfig::chat_kind`: `chat` or `thread`).
+    pub fn capture(self, hub: &Hub, chat: &str) {
         crate::analytics::capture(
             hub,
             crate::analytics::Event::DecisionAnswered,
-            serde_json::Map::from_iter([("via".into(), json!(self))]),
+            serde_json::Map::from_iter([("via".into(), json!(self)), ("chat".into(), chat.into())]),
         );
     }
 }
@@ -335,12 +337,23 @@ pub fn expire(hub: &Hub, entry_id: &str) {
     }
 }
 
-/// Marks a card's data answered with `choice`, also in the text older clients show.
-pub fn mark_answered(data: &mut Value, choice: &str) {
+/// Marks a card's data answered with `choice`, also in the text older clients show. `for_user`: the user's message on
+/// whose word the bot's chat answered it for them (`answer_thread`'s `forUser`).
+pub fn mark_answered(data: &mut Value, choice: &str, for_user: Option<&str>) {
     data["status"] = json!(Status::Answered);
     data["selected"] = choice.into();
-    append_text(data, &format!("Answered: {choice}"));
+    let answered = match for_user {
+        Some(message) => {
+            data["forUser"] = json!({"message": message});
+            "Answered for you"
+        }
+        None => "Answered",
+    };
+    append_text(data, &format!("{answered}: {choice}"));
 }
+
+/// Why `answer_thread`'s `forUser` finds nothing to answer.
+pub const NO_CARD: &str = "that thread has no choice card waiting for the user";
 
 /// Marks a card's data expired, saying why in the text older clients show.
 pub fn mark_expired(data: &mut Value, why: &str) {

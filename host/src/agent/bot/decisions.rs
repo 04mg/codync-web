@@ -10,7 +10,7 @@ use crate::chat::decision::{self, Asker, Expiry, Via};
 use crate::chat::replies;
 use crate::chat::work::external::StartedBy;
 use crate::hub::BotStatus;
-use crate::remote::push::{self, AlertKind};
+use crate::remote::push::{self, AlertKind, AlertSource};
 use crate::store::{Entry, EntryKind, Lane};
 use anyhow::{Result, anyhow, ensure};
 use codync_agent::acp;
@@ -20,6 +20,28 @@ use tokio::sync::oneshot;
 /// The agent's own question, waiting on its card.
 pub(super) struct Asked {
     reply: oneshot::Sender<Result<Value>>,
+}
+
+/// Who answered `request_decision`'s open card.
+#[derive(Clone, Copy)]
+pub(super) enum Picked<'a> {
+    /// The user, with a press.
+    User,
+    /// An outside app (its choice is marked as its own, never the user's words).
+    App(&'a StartedBy),
+    /// The bot's chat, on the user's word in their message `message` (`answer_thread`'s `forUser`): an option, its
+    /// number or own words, as the user's typed answer would be.
+    ForUser { message: &'a str },
+}
+
+impl<'a> Picked<'a> {
+    /// The user's message an answer for them came from.
+    fn for_user(self) -> Option<&'a str> {
+        match self {
+            Picked::ForUser { message } => Some(message),
+            Picked::User | Picked::App(_) => None,
+        }
+    }
 }
 
 /// `request_decision`'s card, open until the user answers it.
@@ -61,7 +83,8 @@ impl Actor {
     pub(super) fn post_decision(&mut self, data: Value, asker: Asker) -> Option<Entry> {
         self.expire_open_card(Expiry::AskedAgain);
         self.close_seg();
-        // A thread's card is answered by a press alone: what the user types in the chat is for the bot there.
+        // In the bot's chat a thread's card takes a press alone: what the user types there is for the bot. A message in
+        // the thread itself answers it (`try_decision_message`).
         let data = if self.cfg.cards_in_chat() { decision::pressed_only(data) } else { data };
         let card = self.add_for_user(EntryKind::Notice, data)?;
         let question = card.data["question"].as_str().unwrap_or_default();
@@ -71,7 +94,16 @@ impl Actor {
         });
         // Tapping it opens where the card is: the thread the user started, else its bot's chat.
         let chat = self.alert_target(self.chat_of(&card));
-        push::notify(&self.hub, &chat, None, &chat.name, &acp::truncate(question, 120), AlertKind::NeedsInput, None);
+        push::notify(
+            &self.hub,
+            &chat,
+            None,
+            &chat.name,
+            &acp::truncate(question, 120),
+            AlertKind::NeedsInput,
+            AlertSource::Card,
+            None,
+        );
         analytics::capture(
             &self.hub,
             Event::DecisionAsked,
@@ -214,7 +246,11 @@ impl Actor {
             by.mark(&mut data, &choice);
         }
         let user = match typed {
-            Some(e) => self.hub.set_entry_turn(&e.id, Some(card.turn), &data),
+            // A message typed in a thread joins the thread's running turn; its card is numbered with its bot's chat's.
+            Some(e) => {
+                let turn = if self.cfg.cards_in_chat() { self.turn } else { Some(card.turn) };
+                self.hub.set_entry_turn(&e.id, turn, &data)
+            }
             None => self.hub.add_entry(&Lane { chat: card.bot_id.clone() }, EntryKind::User, card.turn, &data),
         }
         .ok_or_else(|| anyhow!("couldn't save the user's choice"))?;
@@ -230,32 +266,32 @@ impl Actor {
         // The tool delivered the label even when the old client typed a number. Carry both without losing either.
         let input = match typed {
             Some(entry) if via == Via::Text => {
-                format!("{}\n[Selected: {choice}]", entry.data["text"].as_str().unwrap_or_default())
+                format!("{}\n{}", entry.data["text"].as_str().unwrap_or_default(), selected(&choice))
             }
             _ => choice.clone(),
         };
         self.record_joined_input(&user.id, &input);
-        decision::mark_answered(&mut card.data, &choice);
+        decision::mark_answered(&mut card.data, &choice, None);
         let saved = self.hub.set_entry(id, &card.data);
         self.continue_after_decision();
         ensure!(saved.is_some(), "the choice was delivered but the card could not be saved; do not repeat the action");
-        via.capture(&self.hub);
+        via.capture(&self.hub, self.cfg.chat_kind());
         Ok(answer)
     }
 
-    /// A plain typed message answers the waiting card: an exact choice, its number, or the user's own words.
-    /// Files, quotes, `/commands` and call speech that names no option are ordinary messages and expire it.
+    /// The user's message in the chat or thread where a card waits answers it: an exact choice, its number, or else
+    /// their own words, which the agent reads as it likes. Only a `/command` (and, on a call, speech that names no
+    /// option) is an ordinary message that expires it; in a thread, what the host or an app writes leaves it open.
     /// The message also closes the open card (`close_open_card`), which may change the `text` it goes to the bot with.
     pub(super) fn try_decision_message(&mut self, lane: &Lane, entry_id: &str, text: &mut String) -> bool {
         self.expire_abandoned_decisions();
-        // A thread's card is answered by a press alone: a message in the thread is an ordinary message, which leaves it
-        // open.
-        if lane.chat != self.cfg.id || self.cfg.cards_in_chat() {
+        if lane.chat != self.cfg.id {
             return false;
         }
         let Some(entry) = self.hub.store.entry(entry_id) else { return false };
-        // Host notes and voice relays are not the user's typed answer; a host note leaves a card waiting.
-        if entry.data["from"] == "host" {
+        // Host notes and voice relays are not the user's typed answer; a host note leaves a card waiting. A thread
+        // hears its bot and apps too: only the user's own message there touches its card.
+        if entry.data["from"] == "host" || (self.cfg.is_thread() && !written_by_user(&entry)) {
             return false;
         }
         if let Some(prompt) = self.close_open_card(&entry) {
@@ -285,16 +321,19 @@ impl Actor {
         false
     }
 
-    /// A press on the open card: answered, and the choice goes to the asker as the user's next message, quoting it:
-    /// in the chat, a turn of its own; to a thread, a message in its thread, recorded in its bot's chat too.
-    pub(super) fn answer_open_card(&mut self, id: &str, wanted: &str, by: Option<&StartedBy>) -> Result<Value> {
+    /// A press on the open card (or its answer for the user, `picked`): answered, and the choice goes to the asker as
+    /// the user's next message, quoting it: in the chat, a turn of its own; to a thread, a message in its thread,
+    /// recorded in its bot's chat too.
+    pub(super) fn answer_open_card(&mut self, id: &str, wanted: &str, picked: Picked) -> Result<Value> {
         let card = decision::pending_card(&self.hub.store, id)?;
-        let (choice, via) =
-            decision::answer_card(&card, wanted, false).ok_or_else(|| anyhow!("no such option on that card"))?;
+        let for_user = picked.for_user();
+        let (choice, via) = decision::answer_card(&card, wanted, for_user.is_some())
+            .ok_or_else(|| anyhow!("no such option on that card"))?;
+        let via = if for_user.is_some() { Via::ForUser } else { via };
         self.take_open_card();
         let mut data = json!({"text": choice, "from": "decision", "decisionId": id, "decisionChoice": choice,
             "replyTo": self.quote_card(&card)});
-        if let Some(by) = by {
+        if let Picked::App(by) = picked {
             by.mark(&mut data, &choice);
         }
         if self.cfg.cards_in_chat() {
@@ -304,25 +343,45 @@ impl Actor {
                 Expiry::TaskEnded.capture(&self.hub);
                 return Err(error);
             }
-            self.answered_open(card.clone(), &choice, via)?;
-            // What the user chose shows under the card in the chat.
-            data["status"] = "sent".into();
-            self.hub.add_entry(&Lane { chat: card.bot_id.clone() }, EntryKind::User, card.turn, &data);
+            self.answered_open(card.clone(), &choice, via, for_user)?;
+            // What the user chose shows under the card in the chat; an answer for them shows on the card alone, below
+            // the message of theirs it came from.
+            if for_user.is_none() {
+                data["status"] = "sent".into();
+                self.hub.add_entry(&Lane { chat: card.bot_id.clone() }, EntryKind::User, card.turn, &data);
+            }
         } else {
-            self.answered_open(card, &choice, via)?;
+            self.answered_open(card, &choice, via, for_user)?;
             crate::chat::messages::post(&self.hub, &self.cfg, data)?;
         }
         self.continue_after_decision();
         Ok(json!({"choice": choice}))
     }
 
-    /// The user's message while the open card waits closes it. When it's their answer the card is
-    /// answered and the message quotes its question: the prompt it then goes to the bot with comes back. Anything else
-    /// expires it.
+    /// `answer_thread`'s `forUser`: the bot's chat answers this thread's open `request_decision` card, on the user's
+    /// word in `message`. Only that card: an approval, a sign-in or the agent's own question waits for the user's press.
+    pub(super) fn answer_for_user(&mut self, wanted: &str, message: &str) -> Result<Value> {
+        let Some(id) = self.open_card.as_ref().map(|card| card.id.clone()).filter(|_| self.cfg.cards_in_chat()) else {
+            let (category, why) = if self.asked.is_empty() && self.perms.is_empty() {
+                ("no_card", decision::NO_CARD)
+            } else {
+                (
+                    "approval",
+                    "that thread waits for an approval or its agent's own question: only the user answers it, on its card",
+                )
+            };
+            return Err(analytics::Refused::error(category, why));
+        };
+        self.answer_open_card(&id, wanted, Picked::ForUser { message })
+    }
+
+    /// The user's message while the open card waits closes it. When it's their answer (`message_answer`) the card is
+    /// answered and the message quotes its question, or keeps the quote the user gave it and says which card it
+    /// answers: the prompt it then goes to the bot with comes back. Anything else expires it.
     fn close_open_card(&mut self, entry: &Entry) -> Option<String> {
         let id = self.take_open_card()?.id;
         let card = decision::pending_card(&self.hub.store, &id).ok()?;
-        let Some((choice, via)) = typed_answer(&card, entry).filter(|_| entry.data["from"].is_null()) else {
+        let Some((choice, via)) = message_answer(&card, entry) else {
             decision::expire(&self.hub, &id);
             Expiry::OtherMessage.capture(&self.hub);
             return None;
@@ -330,14 +389,23 @@ impl Actor {
         let mut data = entry.data.clone();
         data["decisionId"] = id.into();
         data["decisionChoice"] = choice.clone().into();
-        data["replyTo"] = self.quote_card(&card);
+        let quoted_other = !data["replyTo"].is_null();
+        if !quoted_other {
+            data["replyTo"] = self.quote_card(&card);
+        }
         let entry = self.hub.set_entry(&entry.id, &data)?;
-        if let Err(error) = self.answered_open(card, &choice, via) {
+        if let Err(error) = self.answered_open(card.clone(), &choice, via, None) {
             tracing::warn!(error = format!("{error:#}"), "typed choice was not saved on its card");
         }
-        let prompt = crate::chat::prompt::of_entry(&self.hub, &self.cfg, &entry);
+        let mut prompt = crate::chat::prompt::of_entry(&self.hub, &self.cfg, &entry);
         // The bot gets the option even when the user typed its number.
-        Some(if via == Via::Text { format!("{prompt}\n[Selected: {choice}]") } else { prompt })
+        if via == Via::Text {
+            prompt = format!("{prompt}\n{}", selected(&choice));
+        }
+        if quoted_other {
+            prompt = format!("{prompt}\n{}", answers(card.data["question"].as_str().unwrap_or_default()));
+        }
+        Some(prompt)
     }
 
     /// The open card's question, as the late answer's `replyTo`.
@@ -345,10 +413,10 @@ impl Actor {
         replies::quote_of(&card.id, &self.cfg.id, card.data["question"].as_str().unwrap_or_default())
     }
 
-    fn answered_open(&self, mut card: Entry, choice: &str, via: Via) -> Result<()> {
-        decision::mark_answered(&mut card.data, choice);
+    fn answered_open(&self, mut card: Entry, choice: &str, via: Via, for_user: Option<&str>) -> Result<()> {
+        decision::mark_answered(&mut card.data, choice, for_user);
         ensure!(self.hub.set_entry(&card.id, &card.data).is_some(), "couldn't save the card");
-        via.capture(&self.hub);
+        via.capture(&self.hub, self.cfg.chat_kind());
         Ok(())
     }
 }
@@ -365,4 +433,48 @@ fn typed_answer(card: &Entry, entry: &Entry) -> Option<(String, Via)> {
     let text = entry.data["text"].as_str().unwrap_or_default();
     decision::answer_card(card, text, true)
         .filter(|(_, via)| plain && (*via != Via::Custom || entry.data["call"].is_null()))
+}
+
+/// What the user's message answers on the open `request_decision` card: an option or its number, else, when the user
+/// wrote it, the message itself as their own words (its files named when it has no text), for the agent to read.
+/// A `/command` runs as its own message, and what a call, an app or the host passes on answers only with an option.
+fn message_answer(card: &Entry, entry: &Entry) -> Option<(String, Via)> {
+    if !written_by_user(entry) {
+        return typed_answer(card, entry).filter(|_| entry.data["from"].is_null());
+    }
+    let text = entry.data["text"].as_str().unwrap_or_default().trim();
+    if crate::market::slash_command(text).is_some() {
+        return None;
+    }
+    if let Some(answer) = decision::answer_card(card, text, true) {
+        return Some(answer);
+    }
+    let words = files(entry);
+    (!words.is_empty()).then_some((words, Via::Custom))
+}
+
+/// Whether the user wrote `entry` in the chat themselves: not passed on by the host, a call or an app.
+fn written_by_user(entry: &Entry) -> bool {
+    entry.data["from"].is_null()
+        && entry.data["call"].is_null()
+        && crate::chat::work::external::app(&entry.data).is_none()
+}
+
+/// The names of the files a message carries, for a card it answers with no text.
+fn files(entry: &Entry) -> String {
+    let names = entry.data["attachments"].as_array().into_iter().flatten();
+    names.filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Which card a message answers when it quotes something else: a `<decision_answer>`.
+fn answers(question: &str) -> String {
+    crate::prompt::Element::new(crate::prompt::Tag::DecisionAnswer)
+        .ours("Answers your card:")
+        .data(question)
+        .to_string()
+}
+
+/// The option a typed answer picks on a card, after the answer: a `<decision_answer>`.
+fn selected(choice: &str) -> String {
+    crate::prompt::Element::new(crate::prompt::Tag::DecisionAnswer).ours("Selected:").data(choice).to_string()
 }

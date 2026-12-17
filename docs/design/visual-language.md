@@ -118,7 +118,8 @@ two cards next to each other read as one family:
 
 Every `/` command shows as a **capsule** (a `field` pill: its source's symbol and its name; no line) wherever it
 acts: in the `/` list's row icon, in the message box and in a sent bubble, the same symbol in all three and on every
-client (on the phones the box and a skill later in a bubble draw only the fill: see below). A capsule means "this does something here", so it is drawn where the command acts: any command leading the
+client. The shape is the desktop's `.command-capsule` everywhere: corner radius 7.5, 5 of side padding, 3 between the
+14 symbol and the name, medium weight. A capsule means "this does something here", so it is drawn where the command acts: any command leading the
 message, and a skill (Codync's, or the agent's own with `skill`) anywhere. The one exception: a command that only runs
 at the start (`/plan`, an agent's `/compact`) written later in the text stays plain text. Rules and behavior:
 [commands](../features/marketplace.md#commands).
@@ -141,8 +142,18 @@ while one answers; the same `AgentIcon` as the roster and the model chip; deskto
 A host older than `source` sends none: a command marked `skill` then counts as `skill`, any other as `command`. The
 terminal has no symbols: its capsule is the word in the chip style, and its `/` list names the source in words
 (Codync, plugin, MCP, the agent's name for its commands and skills). The phones keep their box the platform's own text
-field, so there a capsule is the `field` fill behind the `/<name>` text with no symbol, as is a skill later in a sent
-bubble; only a bubble's leading capsule shows the symbol ([command capsule](../features/marketplace.md#commands)).
+field, so there a capsule draws its symbol where the `/` is and names the command by its `/<name>` word (a Codync
+skill's id, not its title; so does a skill later in a sent bubble) ([command capsule](../features/marketplace.md#commands)).
+
+## Tool calls
+
+A tool call in the steps, Full conversation and an approval is one line: a symbol, then a sentence of what it does
+(**Add task: Fix login**, **GitHub · Create pull request**), then its state (the orb while it runs, an ink check, a
+`danger` cross). A Codync tool's symbol is the one the app already uses for the feature it acts on (Threads'
+checklist for a task, the custom Bots, Workflows and codync-network marks …); only a tool whose feature has no
+symbol in the app gets an SF Symbol of its own. An outside service's tool shows its logo (`ServiceLogo`), else the
+MCP mark. Its arguments open under it as name and value rows in a `field` well. Mapping and rules:
+[tool calls](../features/chat-messages.md#tool-calls).
 
 ## Agent logos
 
@@ -154,7 +165,10 @@ gradient from one table per platform: desktop `components/agent-brands.ts`, Cody
 Android `AgentIcon.kt` (values from each brand's own palette, as lobe-icons records them; `tools/repo-lint.mjs` fails when the three disagree). The colors stay the same
 in both themes; an agent whose official mark is black (Codex/OpenAI, Cursor, Copilot, OpenCode, Grok, Cline, Goose …)
 is drawn in ink, which is that mark's official white version in dark mode. An agent without a logo gets the `terminal`
-symbol in ink. The terminal UI draws no logos.
+symbol in ink. A logo that is a picture in its own colors (Doubao's portrait) is drawn as it is: desktop `pictures`
+in `AgentIcon.tsx`, an iOS asset rendered as original, Android `agentIconIsColor` (generated from its fills). The
+roster's **Agent portrait** setting (Appearance) shows either the bot's icon with the agent's logo as a corner badge
+(default) or only the agent's logo as the face (a group: its members' logos). The terminal UI draws no logos.
 
 ## Review
 
@@ -164,4 +178,4 @@ Before a UI change is done, for each new or changed element:
 - Does it use only the tokens above (ink, fill steps, type roles, spacing, radius)?
 - Is it the card anatomy, a row, or an existing control, rather than a new shape?
 - Does it look right in dark mode and at the largest text size?
-- Is it the same on the desktop, iPhone, Android and terminal ([cross-platform rule](../../CLAUDE.md))?
+- Is it the same on the desktop, iPhone, Android and terminal ([cross-platform rule](../../AGENTS.md#cross-platform-ui-changes))?

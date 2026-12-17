@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 pub async fn capabilities(hub: &Arc<Hub>, me: &Caller<'_>, args: &Value) -> Result<Value> {
     let p = me.principal;
-    let mut agents: Vec<Value> = codync_agent::backends::list()
+    let mut agents: Vec<Value> = codync_agent::backends::list_async()
+        .await?
         .into_iter()
         .filter(|a| a["installed"] == true)
         .map(|a| json!({"id": a["id"], "name": a["name"], "installed": a["installed"], "signedIn": a["signedIn"]}))
@@ -56,7 +57,7 @@ pub async fn capabilities(hub: &Arc<Hub>, me: &Caller<'_>, args: &Value) -> Resu
             out["models"] = Value::Null;
             out["note"] = "Model lists aren't fetched over the cloud: leave model out for the agent's default.".into();
         } else {
-            out["models"] = crate::agent::auth::models(&hub.store, agent, None).await?["models"].clone();
+            out["models"] = crate::agent::auth::models(hub, agent, None).await?["models"].clone();
         }
     }
     Ok(out)

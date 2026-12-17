@@ -1,17 +1,23 @@
-use super::super::call;
 use super::*;
 use crate::access::{Row, Sender};
 use crate::chat::calls::context::tests::{bot, hub};
 use crate::store::{EntryKind, Lane};
 use codync_network::Access;
 
-fn app(id: &str, level: Level, scopes: &[Scope]) -> Principal {
+pub(in crate::chat::team::control) fn app(id: &str, level: Level, scopes: &[Scope]) -> Principal {
     let rows = vec![Row::new(format!("app:{id}"), "*", level)];
     Principal { scopes: scopes.to_vec(), ..Principal::new(id, &format!("App {id}"), Sender::App(id.into()), rows) }
 }
 
 /// A task of `bot`'s box that `thread` works on, started by `client` at `level` (none: the user started it).
-fn put_task(hub: &Hub, bot: &str, id: &str, thread: &str, by: Option<(&str, Level)>, setup: Value) {
+pub(in crate::chat::team::control) fn put_task(
+    hub: &Hub,
+    bot: &str,
+    id: &str,
+    thread: &str,
+    by: Option<(&str, Level)>,
+    setup: Value,
+) {
     let mut task = json!({"id": id, "title": id, "brief": "x", "status": "working", "order": 1, "createdAt": 1,
         "startedAt": 2, "thread": thread, "source": {"kind": "user"}});
     task["setup"] = setup;
@@ -27,7 +33,7 @@ fn put_task(hub: &Hub, bot: &str, id: &str, thread: &str, by: Option<(&str, Leve
     hub.store.save_bot(&t).unwrap();
 }
 
-fn bot_cfg(id: &str) -> BotConfig {
+pub(in crate::chat::team::control) fn bot_cfg(id: &str) -> BotConfig {
     bot(id, "Mika", "/tmp")
 }
 
@@ -120,10 +126,13 @@ async fn an_apps_thread_runs_at_its_level_after_a_restart_too_and_says_who_start
     put_task(&hub, "b1", "full", "thread-c", Some(("a", Level::Allow)), json!({}));
     put_task(&hub, "b1", "users", "thread-d", None, json!({}));
     let access = |t: &str| work::access_of(&hub, &hub.store.bot(t).unwrap().unwrap().config);
+    // Auto only where the OS sandbox holds the thread's agent, which the unit tests' host never runs: Ask here.
     assert_eq!(
         (access("thread-a"), access("thread-b"), access("thread-c"), access("thread-d")),
-        (Access::Ask, Access::Auto, Access::Allow, Access::Allow)
+        (Access::Ask, Access::Ask, Access::Allow, Access::Allow)
     );
+    let held = |t: &str| work::ceiling_of(&hub, &hub.store.bot(t).unwrap().unwrap().config).1;
+    assert!(held("thread-b") && !held("thread-a") && !held("thread-c"), "only Auto is held, and said so");
     let row = &work::wire(&hub, &bot_cfg("b1"))[0];
     assert_eq!(row["startedBy"]["label"], "App a");
     assert!(row.get("source").is_none(), "to an older app it is the user's thread");
@@ -134,8 +143,16 @@ async fn an_apps_thread_runs_at_its_level_after_a_restart_too_and_says_who_start
     by.mark(&mut data, "fix it");
     let e = hub.add_entry(&Lane::main("thread-a"), EntryKind::User, 1, &data).unwrap();
     let prompt = crate::chat::prompt::of_entry(&hub, &thread, &e);
-    assert!(prompt.contains("a message from App a, an outside app") && prompt.ends_with("fix it"), "{prompt}");
+    let app = external::element("App a").attr("id", &e.id).data("fix it");
+    assert_eq!(prompt, app.to_string(), "the app's words, never the user's");
+    assert!(prompt.contains("A message from App a, an outside app"), "{prompt}");
     assert_eq!(data["pasted"], json!(["fix it"]));
+    // An app's `/command` is its words too: it never leads the prompt, where the agent would run it.
+    let mut data = json!({"text": "/compact"});
+    by.mark(&mut data, "/compact");
+    let command = hub.add_entry(&Lane::main("thread-a"), EntryKind::User, 2, &data).unwrap();
+    let prompt = crate::chat::prompt::of_entry(&hub, &thread, &command);
+    assert_eq!(prompt, external::element("App a").attr("id", &command.id).data("/compact").to_string());
     let told = crate::chat::context::render(&hub.store, &thread);
     assert!(told.contains("started by App a") && told.contains("not the user's own words"), "{told}");
     // Ended, as it is a moment before a message that reopens it is saved working: still held to its level.
@@ -258,6 +275,10 @@ async fn an_app_acts_only_on_threads_within_its_level_and_never_approves() {
     put_task(&hub, "b2", "inherits", "thread-i", None, json!({}));
     let inherits = json!({"botId": "b2", "taskId": "inherits", "how": "stop"});
     assert_eq!(refused(&hub, &auto, "thread_steer", inherits).await, Code::ModeEscalationDenied);
+    // And one in the agent's default mode: it runs under no ceiling, so it could act for the app above its level.
+    put_task(&hub, "b1", "default", "thread-d", None, json!({"approval": {"mode": null}}));
+    let default = json!({"botId": "b1", "taskId": "default", "message": "go on"});
+    assert_eq!(refused(&hub, &auto, "thread_send", default).await, Code::ModeEscalationDenied);
     // Only answering writes: any other action reads, and one it doesn't know is refused.
     let odd = json!({"botId": "b1", "taskId": "mine", "action": "Answer"});
     assert_eq!(refused(&hub, &auto, "thread_pending", odd).await, Code::InvalidRequest);
@@ -505,4 +526,9 @@ async fn thread_read_steps_show_what_a_tool_returned_held_to_the_size_asked() {
     }
     let summary = call(&hub, &a, "thread_read", &json!({"botId": "b1", "taskId": "mine"})).await.unwrap();
     assert_eq!(summary["lastReply"], "Fixed the build.", "{summary}");
+}
+
+/// A worker tool call from a client that doesn't take tasks.
+async fn call(hub: &Arc<Hub>, p: &Principal, tool: &str, args: &Value) -> Result<Value> {
+    super::super::call(hub, p, tool, args, super::super::tasks::Shape::Result).await
 }

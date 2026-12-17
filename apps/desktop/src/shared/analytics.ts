@@ -2,8 +2,10 @@
 // only the catalog's events and properties (docs/reference/analytics-events.md): feature use,
 // never content.
 
+import type { DeviceLevel } from './alerts'
 import type { AlertAnalyticsKind } from './alerts'
 import type { AccessPage } from './computer-access'
+import type { PlanUnavailableReason } from './plans'
 
 /** Screens, sheets and tabs, named the same on every client. */
 export type Screen =
@@ -27,6 +29,7 @@ export type Screen =
   | 'artifact'
   | 'remote_screen'
   | 'thread'
+  | 'thread_usage'
   | 'all_work'
   | 'workflows'
   | 'workflow'
@@ -34,7 +37,7 @@ export type Screen =
   | 'workflowEditor'
 
 /** Outbound links, by what they lead to. */
-export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command' | 'whats_new_film' | 'pull_request'
+export type Link = 'github' | 'docs' | 'issues' | 'discord' | 'app_store' | 'demo' | 'tailscale' | 'privacy' | 'support' | 'install_command' | 'whats_new_film' | 'pull_request' | 'markdown'
 
 /** What was done in the full-size picture viewer. */
 export type ImageAction = 'zoom' | 'copy_image' | 'copy_name' | 'download'
@@ -92,6 +95,8 @@ export type AnalyticsEvent =
   | { event: 'screen_viewed'; screen: Screen }
   | { event: 'remote_screen_paused'; screen: 'bot_computer' | 'remote_screen' }
   | { event: 'image_preview_opened' }
+  | { event: 'file_preview_opened'; kind: 'pdf' | 'text'; outcome: 'opened' }
+  | { event: 'file_preview_opened'; kind: 'pdf' | 'text'; outcome: 'failed'; error: 'load' | 'content' }
   | { event: 'image_preview_action'; action: ImageAction; from: ImageFrom; outcome: 'done' | 'failed'; error?: ImageFailure }
   /** A connector's detail sheet opened; nothing connects until Connect. */
   | { event: 'connector_detail_opened'; from: ConnectorFrom; state: 'not_connected' | 'connected' | 'needs_sign_in' | 'needs_runtime' }
@@ -101,8 +106,15 @@ export type AnalyticsEvent =
   | { event: 'conversation_find_opened' }
   | { event: 'conversation_find_searched'; found: boolean }
   | { event: 'quote_opened'; found: boolean }
+  /** A routine's line in the chat was opened; `count`: how many runs it stands for. */
+  | { event: 'routine_notice_opened'; count: number }
+  | { event: 'routine_runs_shown'; on: boolean }
+  /** A bot's fallbacks (or its threads') were put in another order in its settings form. */
+  | { event: 'fallback_reordered'; via: 'drag' | 'keyboard' }
   /** A row of a bot's threads outside its seats was opened: a thread that takes none, or a group chat. */
   | { event: 'outside_thread_opened'; kind: 'thread' | 'reply' }
+  /** A conversation between two bots opened, from its row in a chat or the bot's list of what it does. */
+  | { event: 'conversation_opened'; from: 'row' | 'work'; found: boolean }
   | { event: 'group_task_opened'; found: boolean }
   /** A chat's `Planning · …` notice opened its plan thread: `panel` beside the chat, else (gone from the bot's work) on Threads. */
   | { event: 'plan_notice_opened'; panel: boolean }
@@ -116,6 +128,7 @@ export type AnalyticsEvent =
   | { event: 'ssh_step_after_disconnect' }
   /** Reconnect on an offline computer's heading in the bot list (iOS and Android send `fold` and the others too). */
   | { event: 'computer_heading_tapped'; target: 'reconnect' }
+  | { event: 'memory_both_on_answered'; confirmed: boolean }
   /** An SSH computer stopped connecting, once per change of why: so a computer that's away is never counted as one without its host. */
   | { event: 'ssh_connect_problem'; problem: SSHProblem }
   | { event: 'reach_account_answered'; outcome: ReachOutcome; error?: ClaimFailure }
@@ -123,6 +136,7 @@ export type AnalyticsEvent =
   | { event: 'join_offer_answered'; outcome: 'added' | 'kept_out' | 'failed' }
   | { event: 'cloud_key_saved'; outcome: 'saved' | 'refused' | 'failed'; provider: string }
   | { event: 'cloud_computer_created'; outcome: 'created' | 'refused' | 'failed'; provider: string }
+  | { event: 'cloud_computer_imported'; outcome: 'imported' | 'refused' | 'failed'; provider: string }
   | { event: 'cloud_offer_opened'; provider: string }
   | { event: 'cloud_computer_renamed'; outcome: 'renamed' | 'failed' }
   | { event: 'cloud_computer_deleted'; outcome: 'deleted' | 'refused' | 'failed'; provider: string }
@@ -138,24 +152,34 @@ export type AnalyticsEvent =
   | { event: 'panel_split'; on: boolean }
   /** A plan thread's plan shown in its panel tab: the version shown. */
   | { event: 'plan_viewed'; version: number }
+  /** A plan thread's `v<n>` button or `Plan saved` row, in that thread's tab of a bot's panel: its plan opened as a tab
+   * beside it, or `no_tab` when the panel had no tab for it (it showed the empty chooser before 2.59.0). */
+  | { event: 'plan_tab_opened'; outcome: 'shown' | 'no_tab' }
   | { event: 'panel_maximized'; on: boolean }
   | { event: 'preview_opened'; from: 'address' | 'dev_server' }
   | { event: 'list_layout_changed'; list: 'bots' | 'threads'; option: 'folder' | 'bot' | 'computer' | 'status' | 'activity'; on: boolean }
   /** A folded Threads heading showed a coral mark, once per app session: whose thread gave it, and whether bot
    * threads' status shows on its computer (`bot` with it off is the folded-heading bug, always 0 since its fix). */
   | { event: 'threads_heading_mark'; source: 'user' | 'bot'; bot_status: boolean }
+  | { event: 'markdown_marker_shown' }
   /** A dragged bot was dropped on another computer's row it can't join; `grouped: false` is the merged-list bug, always 0 since its fix. */
   | { event: 'bot_drag_refused'; grouped: boolean }
   /** The Bots list's Hidden section was unfolded (`open`) or folded. */
   | { event: 'hidden_section_toggled'; open: boolean }
   /** A hidden bot was shown again from its row's menu in the Hidden section. */
   | { event: 'bot_unhidden'; source: 'list' }
-  | { event: 'desktop_notifications_set'; on: boolean }
+  | { event: 'notification_level_set'; level: DeviceLevel }
   /** The message box took a picked skill's chip out: where it stood, never which skill. */
   | { event: 'skill_chip_removed'; place: 'start' | 'text' }
+  /** The `/` list's Plan was picked where the bot has no plan mode here (`planUnavailable`): why, never the text. */
+  | { event: 'plan_unavailable'; reason: PlanUnavailableReason; at: 'menu' | 'command' }
+  /** A sent message starting with a `/command` found no bot to read its commands from, so its bubble drew them as text. */
+  | { event: 'command_bubble_unresolved'; where: 'chat' | 'thread' }
   | { event: 'desktop_notification_opened'; kind: AlertAnalyticsKind }
   /** A computer turned the encrypted channel's handshake down for a version (remote-relay.md §6.2): which side must update. */
   | { event: 'channel_version_refused'; needs: 'host' | 'app' }
+  /** A bot's change waited over 5 s for the window to take it in (once per run): the window can't keep up, or hung. */
+  | { event: 'window_fell_behind'; seconds: number }
 
 /** `track`'s body: the event with its properties, from the desktop app. */
 export const trackBody = (event: AnalyticsEvent) => ({ ...event, app: 'desktop' as const })

@@ -144,15 +144,13 @@ struct TimeSeparator: View {
 /// Who wrote a message in a group: their avatar and name in their color.
 struct AuthorLabel: View {
     let botId: String?
-    /// The name for an author that isn't one of this computer's bots (a bot on another computer).
-    var name: String?
     @Environment(BotStore.self) private var model
 
     var body: some View {
         let bot = botId.flatMap { model.bots[$0] }
         HStack(spacing: 8) {
             if let bot { CharacterAvatar(bot: bot, size: 26, animated: false) }
-            Text(model.authorName(botId, fallback: name))
+            Text(model.authorName(botId))
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(bot.map { AvatarPalette.color($0.avatarColor) } ?? Palette.secondary)
         }
@@ -215,38 +213,31 @@ struct UserBubble: View {
             VStack(alignment: .leading, spacing: 4) {
                 if let quote = entry.data.replyTo { QuoteLine(text: quote.text, open: openQuote.map { open in { open(quote.id) } }) }
                 if let text = entry.data.text, !text.isEmpty {
-                    let commands = SlashCommands.all(for: entry.botId, in: model)
-                    let marks = SlashCommands.capsuleWords(text, commands: commands,
-                                                           later: entry.data.userWrote && SlashCommands.readsMidText(model.hostVersion?.version))
-                    if text.hasPrefix("/"), let leading = SlashCommands.leading(text, commands: commands) {
-                        let lead = text.count - leading.rest.count
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            CommandCapsule(command: leading.command, agentRegistry: model.agentRegistry)
-                            if !leading.rest.isEmpty { words(leading.rest, marks: marks.dropFirst().map { ($0.lowerBound - lead)..<($0.upperBound - lead) }) }
-                        }
-                    } else {
-                        words(text, marks: marks)
-                    }
+                    let commands = SlashCommands.sent(entry, in: thread, model: model)
+                    words(text, marks: SlashCommands.capsuleWords(text, commands: commands, later: entry.data.userWrote), commands: commands)
                 }
             }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(Palette.bubbleUser, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .contextActions(reactions: thread == nil ? menu.reactions : nil) { menu.textItems() }
+                .task(id: entry.id) { reportUnresolved() }
     }
 
-    /// The text, a skill it names later on (`marks`, character offsets) set off on the capsule's fill.
-    private func words(_ text: String, marks: [Range<Int>] = []) -> some View {
-        var styled = AttributedString(text)
-        for mark in marks {
-            let start = styled.characters.index(styled.startIndex, offsetBy: mark.lowerBound)
-            let range = start..<styled.characters.index(start, offsetBy: mark.count)
-            styled[range].backgroundColor = Palette.field
-            styled[range].font = .body.weight(.medium)
-        }
-        return Text(styled)
-            .font(.body)
-            .foregroundStyle(Palette.text)
+    /// A command with no bot to read it from shows as text: what this bubble once did in a thread. Counted once per
+    /// message, so a later version shows whether it still happens.
+    private func reportUnresolved() {
+        guard entry.data.text?.hasPrefix("/") == true, model.bots[SlashCommands.botId(of: entry, in: thread)] == nil,
+              Self.unresolvedReported.insert(entry.id).inserted else { return }
+        Analytics.shared.capture(.commandBubbleUnresolved(thread == nil ? .chat : .thread))
+    }
+
+    /// The messages `commandBubbleUnresolved` went for this run: a lazy row's task runs again as it scrolls back into view.
+    @MainActor private static var unresolvedReported: Set<String> = []
+
+    /// The text, each command it names where it acts (`marks`, character offsets) drawn inline as its capsule.
+    private func words(_ text: String, marks: [Range<Int>], commands: [SlashCommand]) -> some View {
+        CapsuleWords(text: text, marks: marks, commands: commands, agentRegistry: model.agentRegistry)
             .textSelection(.enabled)
     }
 

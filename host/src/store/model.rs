@@ -5,6 +5,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// How much a device, or a bot on every device, sounds for. Off isn't one: that device unregisters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationLevel {
+    All,
+    /// What the user waits for and what needs them; the rest arrives silently.
+    Important,
+    /// Only what needs the user (questions, approvals, sign-ins, failures); the rest arrives silently.
+    Needed,
+}
+
 /// Transcript entry kinds (the `kind` column / wire field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -41,6 +52,23 @@ pub enum BotKind {
     Group,
 }
 
+/// What makes a group the conversation of two bots (`chat::team::conversation`): one a `message_bot` request opened.
+/// It isn't listed with the bots; each side's chat links to it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conversation {
+    /// The other side when it isn't one of this computer's bots (a bot on another computer, a coding agent's session,
+    /// the cloud assistant): the group's only member is then this computer's bot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<Peer>,
+}
+
+/// An agent elsewhere, as a conversation names it: its entries' `author` is `id`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+}
+
 /// A bot's answer about one project's agent config (`BotConfig::project_settings`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +88,9 @@ pub struct BotConfig {
     /// A group's bots, in the order they were added.
     #[serde(default)]
     pub members: Vec<String>,
+    /// A group that is two bots' conversation; only the host makes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Conversation>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -117,6 +148,15 @@ pub struct BotConfig {
     /// With Thread settings on, the agents that carry on, in order, when the threads' own can't answer.
     #[serde(default)]
     pub thread_fallbacks: Vec<Fallback>,
+    /// With Thread settings on, how the threads are approved (a mode id, as `mode`); none: as the chat is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_mode: Option<String>,
+    /// With Thread settings on, whether the threads ask for Fast mode; none: the chat's, on the chat's agent only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_fast_mode: Option<bool>,
+    /// With Thread settings on, when the threads' conversations are summarized; none: as the chat's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_compaction: Option<codync_mem::compaction::Threshold>,
     /// The bot may set its own fallbacks (`chat` server's `set_fallbacks`). On unless the user turns it off.
     #[serde(default = "yes")]
     pub self_fallbacks: bool,
@@ -142,7 +182,7 @@ pub struct BotConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
     /// A plan thread (`chat::plan`): it reads and plans, never changes anything; copied from its task so every
-    /// actor-side check (its `chat` tools, its mode, the read-only gate) reads it here.
+    /// actor-side check (its `chat` tools, its mode, the OS sandbox) reads it here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
     /// The roster section it shows in; none when unset. Trimmed and checked (`hub::sections`).
@@ -150,6 +190,9 @@ pub struct BotConfig {
     pub section: Option<String>,
     #[serde(default)]
     pub notify: Option<bool>,
+    /// This bot's level on every device that notifies; unset follows each device's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_level: Option<NotificationLevel>,
     /// Connector ids (MCP servers) handed to the agent; see `market`.
     #[serde(default)]
     pub connectors: Vec<String>,
@@ -181,6 +224,33 @@ pub struct BotConfig {
     /// it got it sends `null` where there is no switch.
     #[serde(default, deserialize_with = "null_as_false")]
     pub harness_memory: bool,
+    /// Uses Codync's memory (`chat::memory`): its opening, tools, folders and dreaming. Off only beside the harness's
+    /// own memory (`agent::own_memory::settle`), which then is the bot's only memory; its files stay.
+    #[serde(default = "yes")]
+    pub codync_memory: bool,
+    /// Codync's memory keeps what the user says about themselves (who they are, their people, preferences), not only
+    /// the work (`chat::memory::person`).
+    #[serde(default = "yes")]
+    pub remember_person: bool,
+    /// The agent, login and model dreaming runs on whatever the bot's agent is (`agent::fallback::dreaming`); `None`:
+    /// the bot's own agent and login, on the model `dream_model_rule` picks.
+    #[serde(default)]
+    pub dream_agent: Option<Fallback>,
+    /// Which model of the bot's own agent dreaming runs on, when it follows the bot (`dream_agent` none).
+    #[serde(default, deserialize_with = "or_default")]
+    pub dream_model_rule: DreamModelRule,
+    /// The model dreaming runs on for each agent (`codync_agent::backends::agent_id`) under
+    /// [`DreamModelRule::PerAgent`]; an agent it doesn't name runs the cheapest. Kept under the other rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dream_models: BTreeMap<String, String>,
+    /// Minutes the bot stays quiet before dreaming reads its latest conversations (`chat::memory::dream`);
+    /// `None`: the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_idle_minutes: Option<u32>,
+    /// The user's messages that start a dreaming run without waiting for quiet, and the most one run reads;
+    /// `None`: the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream_batch: Option<u32>,
     /// When Codync summarizes the bot's chat ahead of time (see `agent::bot::compaction`); only for an agent it can
     /// ask to, and the apps show it only there. `null` and values from a newer app read as the default.
     #[serde(default)]
@@ -194,9 +264,10 @@ pub struct BotConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_of: Option<String>,
     /// The most threads that work on the bot's box at once (see `chat::work`): 1 to [`MAX_THREADS`], or `None`
-    /// (`null` on the wire and in the store) for no ceiling. Saved without the field: [`DEFAULT_THREADS`]. Apps from
-    /// before `hello.unlimitedThreads` read `null` as a host without the setting: they hide it and never send it.
-    #[serde(default = "default_max_threads")]
+    /// (`null` on the wire and in the store) for no ceiling, which is also what a bot saved without the field gets.
+    /// Apps from before `hello.unlimitedThreads` read `null` as a host without the setting: they hide it and never
+    /// send it.
+    #[serde(default)]
     pub max_threads: Option<u8>,
     /// When a thread of the bot's own work or the user's gets a git worktree of its own (see
     /// `chat::work::worktree`). Only matters where the thread's folder is in a repository.
@@ -254,10 +325,8 @@ impl WorktreeMode {
     }
 }
 
-/// The most threads a bot may be set to run at once.
-pub const MAX_THREADS: u8 = 6;
-/// The threads a bot runs at once unless the user changed it.
-pub const DEFAULT_THREADS: u8 = 3;
+/// The most threads a bot may be set to run at once (`hello.maxThreadsLimit`); no ceiling is `None`, the default.
+pub const MAX_THREADS: u8 = 99;
 
 /// The usage percents a usage brake (`slowNearLimitPercent`, `pauseNearLimitPercent`) may be set to, in steps of
 /// [`BRAKE_STEP`].
@@ -276,11 +345,6 @@ fn default_slow_percent() -> u8 {
 
 fn default_pause_percent() -> u8 {
     DEFAULT_PAUSE_PERCENT
-}
-
-#[expect(clippy::unnecessary_wraps, reason = "serde `default` fn: returns the `Option` field's type")]
-fn default_max_threads() -> Option<u8> {
-    Some(DEFAULT_THREADS)
 }
 
 /// A thread bot's id starts with this; a bot's and a group's are plain UUIDs.
@@ -326,8 +390,8 @@ impl BotConfig {
         self.is_thread() && is_group_chat_id(&self.id)
     }
 
-    /// A thread whose cards go to its bot's chat, where only a press answers them: every thread but a plan thread,
-    /// which is a conversation with the user of its own (its cards stay in it and take typed answers, as a chat's).
+    /// A thread whose cards go to its bot's chat, where only a press answers them (a message in the thread answers them
+    /// too): every thread but a plan thread, which is a conversation with the user of its own (its cards stay in it).
     pub fn cards_in_chat(&self) -> bool {
         self.is_thread() && !self.plan
     }
@@ -335,6 +399,17 @@ impl BotConfig {
     /// A thread of the bot's box, on a task: a side row that isn't a group chat.
     pub fn in_box(&self) -> bool {
         self.is_thread() && !self.is_group_chat()
+    }
+
+    /// Which chat of its bot this is, for analytics: `group` (its chat in a group), `thread` or `chat` (its own).
+    pub fn chat_kind(&self) -> &'static str {
+        if self.is_group_chat() {
+            "group"
+        } else if self.in_box() {
+            "thread"
+        } else {
+            "chat"
+        }
     }
 
     /// The bot it is to the user: a thread's bot, else itself.
@@ -349,15 +424,39 @@ impl BotConfig {
         Self { id: self.owner().to_owned(), thread_of: None, ..self.clone() }
     }
 
-    /// The steps the bot runs besides its own agent: its fallbacks and, with Thread settings on, its threads' agent and theirs.
+    /// The steps the bot runs besides its own agent: its fallbacks, with Thread settings on its threads' agent and theirs,
+    /// and dreaming's own agent.
     pub fn fallback_steps(&self) -> impl Iterator<Item = &Fallback> {
-        self.fallbacks.iter().chain(&self.thread_agent).chain(&self.thread_fallbacks)
+        self.fallbacks.iter().chain(&self.thread_agent).chain(&self.thread_fallbacks).chain(&self.dream_agent)
     }
 
     /// [`Self::fallback_steps`], to change.
     pub fn fallback_steps_mut(&mut self) -> impl Iterator<Item = &mut Fallback> {
-        self.fallbacks.iter_mut().chain(&mut self.thread_agent).chain(&mut self.thread_fallbacks)
+        self.fallbacks
+            .iter_mut()
+            .chain(&mut self.thread_agent)
+            .chain(&mut self.thread_fallbacks)
+            .chain(&mut self.dream_agent)
     }
+}
+
+/// Which model of the bot's own agent dreaming runs on. `null` and values from a newer app read as the default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DreamModelRule {
+    /// The bot's own model.
+    Same,
+    /// The agent's cheapest (`codync_agent::models_chain::cheapest_model`), else the bot's own.
+    #[default]
+    Cheapest,
+    /// The one `dream_models` names for the agent, else the cheapest.
+    PerAgent,
+}
+
+fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    value: D,
+) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(value)?).unwrap_or_default())
 }
 
 /// One step of a bot's fallback chain: another agent and the model to use on it.
@@ -397,7 +496,7 @@ fn default_shape() -> String {
     "blob".into()
 }
 
-/// kv key for the agent session of one of a bot's routine runs (`slot`: see `routines::session_slot`).
+/// kv key for the agent session of one of a bot's workflow steps (`slot`: see `workflows::session_slot`).
 pub fn run_session_key(bot_id: &str, slot: &str) -> String {
     format!("lane.session.{bot_id}@{bot_id}/{slot}")
 }
@@ -473,15 +572,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_kind_names_the_bots_own_chat_a_thread_or_a_group_chat() {
+        let kind = |id: &str, thread_of: Option<&str>| {
+            let cfg = serde_json::json!({"id": id, "name": "B", "backend": "claude", "threadOf": thread_of});
+            serde_json::from_value::<BotConfig>(cfg).expect("a bot").chat_kind()
+        };
+        assert_eq!(kind("b", None), "chat");
+        assert_eq!(kind("thread-1", Some("b")), "thread");
+        assert_eq!(kind("groupchat-g.b", Some("b")), "group");
+    }
+
+    #[test]
     fn the_old_names_of_a_bots_thread_settings_are_no_longer_read() {
         // Stored bots were renamed once (`schema::migrate_9`); `updateBot` takes only the new names.
         let old = serde_json::json!({"id": "b", "name": "B", "backend": "claude", "taskOf": "b1",
             "maxAgents": 5, "taskWorktrees": false});
         let cfg: BotConfig = serde_json::from_value(old).expect("a bot");
-        assert_eq!(
-            (cfg.thread_of, cfg.max_threads, cfg.worktree_mode),
-            (None, Some(DEFAULT_THREADS), WorktreeMode::SideBySide)
-        );
+        assert_eq!((cfg.thread_of, cfg.max_threads, cfg.worktree_mode), (None, None, WorktreeMode::SideBySide));
     }
 
     #[test]
@@ -491,7 +598,7 @@ mod tests {
             v.as_object_mut().expect("an object").extend(extra.as_object().expect("an object").clone());
             serde_json::from_value(v).expect("a bot")
         };
-        assert_eq!(bot(serde_json::json!({})).max_threads, Some(DEFAULT_THREADS), "left out: the default");
+        assert_eq!(bot(serde_json::json!({})).max_threads, None, "left out: no ceiling");
         let unlimited = bot(serde_json::json!({"maxThreads": null}));
         assert_eq!(unlimited.max_threads, None);
         let saved = serde_json::to_value(&unlimited).expect("json");

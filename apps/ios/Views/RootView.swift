@@ -61,7 +61,7 @@ struct RootView: View {
             // setup. Keep this device-level milestone across account changes and unpairing.
             if !empty { completeOnboarding(via: startedCloud ? .cloud : accounts.approvedAccess.isEmpty ? .paired : .account) }
         }
-        .codyncDialog("Something went wrong", isPresented: errorShown, message: errorMessage, cancel: "OK", inPlace: true) { [] }
+        .notice("Something went wrong", isPresented: errorShown, message: errorMessage)
         .codyncOverlay(isPresented: Binding(get: { screenTarget.wrappedValue != nil }, set: { if !$0 { screenTarget.wrappedValue = nil } })) { close in
             if let target = screenTarget.wrappedValue, let store = accounts.store(for: target.computerId) {
                 ScreenView(watching: target.request.watching, close: close)
@@ -159,8 +159,12 @@ struct RootView: View {
                 NavigationStack(path: path) {
                     BotListView()
                         .safeAreaInset(edge: .bottom, spacing: 0) { AccessBanners() }
+                        // The list decides the bar, from the open chat: hidden on the chat itself, it came back only
+                        // once Back's transition had ended. The selection clears as Back starts, so the bar comes back
+                        // with the transition.
+                        .toolbar(accounts.selection == nil ? .visible : .hidden, for: .tabBar)
                         .navigationDestination(for: BotReference.self) { ref in
-                            ChatScreen(ref: ref).toolbar(.hidden, for: .tabBar)
+                            ChatScreen(ref: ref)
                         }
                 }
             }
@@ -373,9 +377,9 @@ private struct UsageSheet: View {
         .background(Palette.background)
         // What failed here (a switch, a drag) shows over this sheet, not under it at the root,
         // where the same error clears with this one.
-        .codyncDialog("Something went wrong", isPresented: Binding(
+        .notice("Something went wrong", isPresented: Binding(
             get: { store?.lastError != nil }, set: { if !$0 { store?.lastError = nil } }
-        ), message: store?.lastError, cancel: "OK", inPlace: true) { [] }
+        ), message: store?.lastError)
         .tracked(.screenViewed(.usage))
     }
 }

@@ -44,6 +44,7 @@ struct BotListView: View {
     @AppStorage(ListLayout.botsByComputer) private var byComputer = true
     @AppStorage(ListLayout.botsByStatus) private var byStatus = false
     @AppStorage(AgentLogos.storageKey) private var agentLogos = true
+    @AppStorage(AgentPortrait.storageKey) private var portraitStyle = AgentPortrait.icon
     private var sectionOrder: RosterSectionOrder {
         get { RosterSectionOrder(data: sectionOrderData) }
         nonmutating set { sectionOrderData = newValue.data }
@@ -358,7 +359,7 @@ struct BotListView: View {
                 GroupEditorView(group: target.group).environment(store)
             }
         }
-        .codyncDialog("Delete \(confirmDelete?.bot.name ?? "bot")?",
+        .confirmation("Delete \(confirmDelete?.bot.name ?? "bot")?",
                       isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
                       message: confirmDelete?.bot.isGroup == true ? "Its bots and their own chats stay." : "Files it changed on your computer stay as they are.") {
             let item = confirmDelete
@@ -366,7 +367,7 @@ struct BotListView: View {
                 if let item { accounts.store(for: item.ref.computerId)?.delete(item.bot) }
             }]
         }
-        .codyncDialog("Start a new session?",
+        .confirmation("Start a new session?",
                       isPresented: Binding(get: { confirmNewSession != nil }, set: { if !$0 { confirmNewSession = nil } }),
                       message: "The conversation stays here, but the agent starts with a fresh context.") {
             let item = confirmNewSession
@@ -531,7 +532,10 @@ struct BotListView: View {
         let line = RosterLine.bot(item, store)
         let card = RoundedRectangle(cornerRadius: 16, style: .continuous)
         // The agent's logo marks the avatar only while the computer's bots mix agents.
-        let agent = agentLogos && !bot.isGroup && store.mixesAgents ? bot.runningAgent : nil
+        // Original picture still names the agent when logos are off: that picture is the face.
+        let running = bot.isGroup ? nil : bot.runningAgent
+        let original = portraitStyle == .original
+        let agent = (original || (agentLogos && store.mixesAgents)) ? running : nil
         let name = agent.map { "\(bot.name), \(store.backendName($0))" } ?? bot.name
         // A plain button instead of a NavigationLink: same push, no chevron.
         return Button { accounts.selection = item.ref } label: {
@@ -554,7 +558,7 @@ struct BotListView: View {
         }
         .contextActions {
             var items = [MenuItem(bot.pinned ? "Unpin" : "Pin", icon: bot.pinned ? "pin.slash" : "pin") { store.setPinned(bot, !bot.pinned) }]
-            // Below Pin, like the desktop; an older computer has no sections.
+            // Below Pin, like the desktop; once the host answers.
             if store.supportsSections { items.append(sectionMenu(bot, store: store)) }
             items += sharedItems(item, store: store)
             if !bot.lead && !bot.isGroup && store.supportsLeadChoice {
@@ -564,7 +568,7 @@ struct BotListView: View {
             if !bot.lead {
                 items.append(MenuItem("Hide from list", icon: "eye.slash") { store.setHidden(bot, true) })
             }
-            // An older computer keeps its lead.
+            // The lead is deleted only once the host answers.
             if !bot.lead || store.supportsLeadChoice {
                 items.append(MenuItem("Delete", icon: "trash", destructive: true) { confirmDelete = item })
             }

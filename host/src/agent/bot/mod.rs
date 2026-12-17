@@ -14,7 +14,7 @@
 //!
 //! Lanes: besides its own chat, a bot talks in group chats, from its group chat for each
 //! group (an actor of its own, writing to the group's transcript; see `group::chats`). A
-//! routine run talks in its chat from a session of its own (see `session`).
+//! workflow step talks in its chat from a session of its own (see `session`).
 
 mod adopt;
 mod background_tasks;
@@ -28,6 +28,7 @@ mod elicitations;
 mod fallback;
 mod fast_mode;
 mod files;
+mod fork;
 mod held;
 mod inflight;
 mod launch;
@@ -35,11 +36,14 @@ mod lifecycle;
 mod modes;
 mod opencode_logins;
 mod queue;
+mod recall;
 mod rewind;
 mod session;
 mod sign_in;
 mod steer;
 mod tool_entry;
+mod tool_input;
+pub(crate) mod tool_label;
 mod turn;
 mod updates;
 
@@ -50,12 +54,18 @@ pub use commands::{
     CommandSource, NamedSkills, listed as agent_commands, listed_skills as agent_skills,
     remark_saved as remark_agent_skills,
 };
-pub use compaction::{agents_own_size, context_window, offers_threshold};
-pub(crate) use fallback::{kept_step, leave_fallback, owe_move, owe_switch};
+pub use compaction::{agents_own_size, offers_threshold};
+pub(crate) use fallback::{context_window, kept_step, leave_fallback, on_fallback, owe_move, owe_switch};
 use inflight::Inflight;
-pub(crate) use inflight::resumable;
-pub(crate) use launch::{Background, launch_commands, select_model, start_agent, start_first, system_prompt};
+pub(crate) use inflight::{forget_running_turn, resumable};
+pub(crate) use launch::{
+    Background, launch_commands, resolve_candidate, select_model, start_agent, start_first, system_prompt,
+};
+pub(crate) use modes::{antigravity_cli_usable, mode_request};
+pub(crate) use recall::sweep_loop as recall_sweep_loop;
+pub use recall::{RecallAsk, RecallRefused, RecallVia, Recalled};
 pub use rewind::{Rewound, point as rewind_point};
+pub(crate) use updates::permission_card;
 
 use crate::agent::shim::{Kept, Unkept};
 use crate::chat::context::{Identity, Snapshot};
@@ -70,7 +80,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 /// How a notice renders in the chat (wire values: `info` / `error`).
@@ -113,20 +123,18 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         lane,
         turn_session: None,
         active_group: None,
-        active_routine: None,
         active_workflow: None,
         routine_deadline: None,
         routine_timed_out: false,
-        routine_completion: None,
         session_fresh: false,
         model_moved: false,
+        fork_failed: false,
         unfiled: codex_section::Unfiled::default(),
         profile_resend: HashSet::new(),
         compacting: None,
         raw_prompt: false,
         handoff: None,
         compaction_notice: None,
-        applied_system: HashMap::new(),
         dreamer,
         turn_text: None,
         versions,
@@ -143,7 +151,6 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         steers_in_flight: HashMap::new(),
         held_done: None,
         joined_failure: None,
-        active_request: None,
         task_source: crate::chat::work::Source::Bot,
         reply_hops: None,
         host_turn: None,
@@ -156,6 +163,7 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         done_tx: None,
         plan_entry: None,
         last_text: None,
+        turn_notes: Vec::new(),
         sent: Vec::new(),
         reacted: Reacted::No,
         joined: false,
@@ -165,10 +173,9 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         asked: HashMap::new(),
         open_card: None,
         stop_requested: false,
-        plan_mode_left: false,
-        plan_mode: None,
         stopped_for_message: false,
         cancel_deadline: None,
+        heard: Instant::now(),
         exit_tail: None,
         agent_error: None,
         agent_text: String::new(),
@@ -182,6 +189,8 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig) -> BotHandle {
         detached_checked: Instant::now(),
         relay: fallback::Relay::default(),
         prompt_id: None,
+        prompt_sent: None,
+        turn_turbo: false,
         rewinding: None,
     };
     let task = tokio::spawn(actor.run(rx, interrupted, kept));
@@ -195,7 +204,7 @@ pub(crate) enum Instructions {
     ClaudeMeta,
     /// ACP `systemPrompt` (append), which the agent keeps across compaction.
     SystemPrompt,
-    /// A `<bot-profile>` block before the first message, sent again after a compaction.
+    /// A `<bot_profile>` block before the first message, sent again after a compaction.
     FirstMessage,
 }
 
@@ -221,6 +230,8 @@ pub(crate) struct Conn {
     /// Its `initialize` answer, and the command it runs as: what a later host needs to take it over (`adopt`).
     init: Value,
     command: String,
+    /// True when this process was started with Antigravity's `--dangerously-skip-permissions` flag.
+    pub(crate) turbo: bool,
     /// What the agent said it can do with sessions besides creating them. A reopened session's replay is thrown away
     /// (`drop_replay`), as the host keeps the chat itself.
     sessions: Capabilities,
@@ -228,10 +239,12 @@ pub(crate) struct Conn {
     /// Sessions already created or loaded in this process, and when each was last used (or when work
     /// its agent ran in the background last ended: `idle_from_now`).
     loaded: HashMap<String, Instant>,
-    /// A finished routine run's session it couldn't close is still open, with its MCP servers (`release_spent`).
+    /// A finished thread turn's session it couldn't close is still open, with its MCP servers (`release_spent`).
     spent: bool,
+    /// An idle stop was held by detached work and `agent_idle_held` sent, once per process.
+    idle_held: bool,
     started: Instant,
-    /// A `session/new` or `session/load` is waiting for its answer. Still set when a routine's time limit cut it short:
+    /// A `session/new` or `session/load` is waiting for its answer. Still set when a time limit cut it short:
     /// the agent may then open that session, tools and all, under an id the host never learns (`drop_unanswered`).
     opening: bool,
     /// Each live session's Fast mode option, as the agent last listed it.
@@ -239,6 +252,9 @@ pub(crate) struct Conn {
     /// Each live session's modes, as the agent last listed them, and the sessions already switched to the bot's.
     modes: HashMap<String, codync_agent::modes::Modes>,
     mode_set: HashSet<String>,
+    /// A session taken over from a host that didn't pass on its modes (`Kept::modes`): the agent lists them only as a
+    /// session opens, so the bot's mode is asked for as it is (`Actor::sync_mode`).
+    modes_unread: Option<String>,
     /// The agent reports compactions (`compaction_update`); until it does, a fall in usage stands in for them.
     reports_compaction: bool,
     /// Each session's context use and window size at its last `usage_update` that reported use (a stream's
@@ -250,9 +266,17 @@ pub(crate) struct Conn {
     on_profile: Option<crate::agent::login_profiles::Running>,
     /// The `CODEX_HOME` the process started with, when it isn't Codex's own default.
     codex_home: Option<String>,
+    /// The locked paths its sandbox can't block writes to (Linux), put back after each turn and when it ends. Some
+    /// exactly when the process started in the OS sandbox (empty where the kernel blocks them).
+    locks: Option<Arc<codync_sandbox::Snapshot>>,
 }
 
 impl Conn {
+    /// Whether the process started in the OS sandbox: an agent a shim kept from before may not have.
+    pub(crate) fn sandboxed(&self) -> bool {
+        self.locks.is_some()
+    }
+
     pub(crate) fn adapter(&self) -> Adapter {
         self.sessions.adapter
     }
@@ -295,6 +319,16 @@ pub(crate) enum SegKind {
     Thought,
 }
 
+impl SegKind {
+    /// Its name in analytics (`stop_forced`'s `streaming`).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thought => "thought",
+        }
+    }
+}
+
 enum Seg {
     None,
     Open { kind: SegKind, entry_id: String, buf: String, flushed: Instant, dirty: bool },
@@ -309,26 +343,28 @@ struct Actor {
     conn: Option<Conn>,
     /// The main session: the bot's own chat (a group chat's: that group's room turns).
     session_id: Option<String>,
-    /// Routine run slot -> the run's session (loaded from kv on first use).
+    /// Workflow step slot -> the step's session (loaded from kv on first use).
     run_sessions: HashMap<String, String>,
     /// Where the current (or last) turn talks; entries go there.
     lane: Lane,
     /// The session the current turn prompts.
     turn_session: Option<String>,
     active_group: Option<GroupTurn>,
-    active_routine: Option<String>,
     active_workflow: Option<String>,
+    /// The running workflow step's time limit; a thread's routine run's, for its session's setup.
     routine_deadline: Option<Instant>,
+    /// The workflow step hit its time limit, and its agent was stopped.
     routine_timed_out: bool,
-    routine_completion: Option<RoutineCompletion>,
     /// True until the first prompt of a new ACP session has been sent.
     session_fresh: bool,
     /// The chain moved the bot to another model on its login (`settle_model`): the session it reopens next is set to
     /// that model even when the agent's answer lists none.
     model_moved: bool,
+    /// A conversation chat's fork didn't open: its next session starts new.
+    fork_failed: bool,
     /// The new Codex sessions that aren't in Codex's Codync section yet.
     unfiled: codex_section::Unfiled,
-    /// Sessions that compacted away the `<bot-profile>` their first message carried; their next prompt carries
+    /// Sessions that compacted away the `<bot_profile>` their first message carried; their next prompt carries
     /// a fresh one.
     profile_resend: HashSet<String>,
     /// The running turn is a compaction the host started (`Some(true)` while the user is away).
@@ -339,8 +375,6 @@ struct Actor {
     handoff: Option<String>,
     /// The chat line of the last compaction, which a late summary fills in.
     compaction_notice: Option<String>,
-    /// Session -> the instructions this process last handed Claude as its system prompt.
-    applied_system: HashMap<String, String>,
     dreamer: mpsc::UnboundedSender<memory::DreamEvent>,
     /// The user's words for this turn (None for a hidden turn or one not from the user); feeds memory.
     turn_text: Option<String>,
@@ -367,9 +401,8 @@ struct Actor {
     steers_in_flight: HashMap<String, steer::InFlight>,
     /// How the running turn ended, while the agent still owes an answer to a steer (`turn_ended`).
     held_done: Option<Done>,
-    active_request: Option<crate::chat::team::BotRequest>,
     /// A thread's running turn works a task that came from here (`chat::work`): a routine's run and another bot's
-    /// request keep the rules those turns have in a chat. Anything else: the bot's own.
+    /// request keep their own rules. Anything else: the bot's own.
     task_source: crate::chat::work::Source,
     /// During a turn that takes bot replies: the hops of their chain (see `chat::team::BotReply`).
     reply_hops: Option<u8>,
@@ -393,6 +426,8 @@ struct Actor {
     plan_entry: Option<String>,
     /// What it wrote last this turn, since its last `send_message` or `react`.
     last_text: Option<String>,
+    /// Streamed narration entries of this attempt, oldest first: read by `Actor::so_far` on a mid-turn takeover.
+    turn_notes: Vec<String>,
     /// Messages the bot sent the user this turn (`send_message`); none: its last text is the reply.
     sent: Vec<String>,
     /// The bot's `react` this turn; with no message sent, it is the reply.
@@ -415,16 +450,13 @@ struct Actor {
     /// message.
     open_card: Option<decisions::OpenCard>,
     stop_requested: bool,
-    /// A plan thread's agent left its read-only mode mid-turn: it is put back before its next request is answered
-    /// (`modes::hold_plan_mode`) and before its next turn.
-    plan_mode_left: bool,
-    /// The mode a plan thread's session is held in (its agent's id), once set.
-    plan_mode: Option<String>,
     /// Send now stopped the turn for a waiting message (`steer`): that message going out says so, not a `Stopped.`
     /// line drawn under it.
     stopped_for_message: bool,
     /// A cancelled turn still running past this stops its agent process.
     cancel_deadline: Option<Instant>,
+    /// When the agent last sent an update, or the turn began.
+    heard: Instant,
     /// Last stderr lines of an agent process that just exited.
     exit_tail: Option<String>,
     /// The error the agent said its turn ended in while answering it as a success (pi, `codync_agent::pi::turn_result`).
@@ -455,24 +487,26 @@ struct Actor {
     relay: fallback::Relay,
     /// The running turn's `session/prompt`, which a later host can wait on in its place (`adopt`).
     prompt_id: Option<i64>,
+    /// When this host sent that prompt (`None` for one it took over).
+    prompt_sent: Option<SystemTime>,
+    /// Whether the running turn's chosen process carried Antigravity's Turbo launch flag, kept even if that process
+    /// exits or is force-stopped before `report_turn`.
+    turn_turbo: bool,
     /// A rewind waiting for the running turn to end (`rewind`).
     rewinding: Option<rewind::Pending>,
-}
-
-struct RoutineCompletion {
-    id: String,
-    status: crate::routines::Status,
-    detail: Option<String>,
-    text: Option<String>,
-    /// It hit its time limit, so it isn't tried again on its own.
-    timed_out: bool,
 }
 
 type Done = Result<Value>;
 
 impl Actor {
+    /// The connected adapter's `agentInfo.name`, as analytics events name it.
+    fn adapter_name(&self) -> Option<&str> {
+        self.conn.as_ref().and_then(|c| c.sessions.name.as_deref())
+    }
+
     /// The running turn is over, with every steer answered (`turn_ended`): it finishes or goes on with the next agent.
     async fn on_turn_done(&mut self, done: Done, done_tx: &mpsc::UnboundedSender<Done>) {
+        self.restore_locked().await;
         // Updates sent before the prompt response are already queued; apply them first.
         // That includes the text the refusal check below reads (`chat::oneshot` does the same).
         while let Some(inc) = self.conn.as_mut().and_then(|c| c.rx.try_recv().ok()) {
@@ -499,7 +533,7 @@ impl Actor {
         {
             return;
         }
-        let (session, routine) = (self.turn_session.clone(), self.active_routine.is_some());
+        let session = self.turn_session.clone();
         let failed = done.as_ref().is_err_and(acp::may_end_session);
         let left = self.left_running(&done).await;
         if self.finish_turn(&done, left.as_ref()) {
@@ -507,9 +541,9 @@ impl Actor {
             return self.next_in_queue(done_tx).await;
         }
         match session {
-            // A thread's session is spent like a run's; a task that follows reopens it. A group chat keeps its
+            // A thread's session is spent with its turn; a task that follows reopens it. A group chat keeps its
             // agent for the room's next turn, as a bot does for its chat.
-            Some(sid) if routine || self.cfg.in_box() => self.release_spent(&sid).await,
+            Some(sid) if self.cfg.in_box() => self.release_spent(&sid).await,
             Some(sid) if failed => self.close_reopenable(&sid).await,
             _ => {}
         }
@@ -523,14 +557,7 @@ impl Actor {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
         self.done_tx = Some(done_tx.clone());
         let mut flush_tick = tokio::time::interval(Duration::from_millis(300));
-        if let Some(run) = self.hub.routines.recovery(&self.cfg.id) {
-            if let Some(kept) = &kept {
-                self.drop_kept(kept, Unkept::Routine).await;
-            }
-            self.active_routine = Some(run.id.clone());
-            self.routine_deadline = Some(Instant::now() + self.hub.routines.timeout(&run.id));
-            self.resume_interrupted(Lane::main(&self.cfg.id), &done_tx).await;
-        } else if let Some(lane) = interrupted {
+        if let Some(lane) = interrupted {
             self.take_over(lane, kept, &done_tx).await;
         } else if let Some(kept) = kept.as_ref().filter(|kept| kept.prompt.is_none()) {
             self.take_idle(kept).await;
@@ -553,11 +580,7 @@ impl Actor {
                         conn.acp.ack(&conn.rx).await;
                     }
                     self.expire_abandoned().await;
-                    if self.routine_completion.is_some() && self.retry_routine_completion() {
-                        self.set_inflight(false);
-                        self.next_in_queue(&done_tx).await;
-                    }
-                    if (self.active_routine.is_some() || self.active_workflow.is_some()) && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
+                    if self.active_workflow.is_some() && self.turn.is_some() && self.routine_deadline.is_some_and(|deadline| Instant::now() >= deadline) && !self.routine_timed_out {
                         self.routine_timed_out = true;
                         self.stop_requested = true;
                         self.kill_agent().await;
@@ -565,6 +588,7 @@ impl Actor {
                     // The agent ignored the cancel: stop its process so the bot is free again.
                     if self.turn.is_some() && self.cancel_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         self.cancel_deadline = None;
+                        self.report_stop_forced();
                         self.kill_agent().await;
                     }
                     self.tend_own_turn();
@@ -581,7 +605,6 @@ impl Actor {
         self.leave_running().await;
         self.files.cancel();
         self.hub.end_turn(&self.cfg.id);
-        self.complete_request(Err(anyhow!("recipient shut down")), true);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
         self.expire_perms();
@@ -645,7 +668,7 @@ impl Actor {
 }
 
 /// Told to a bot whose turn the previous host process cut off (Grok Bot's upgrade resume).
-const RESUME_PROMPT: &str = "[Codync restarted on this computer and interrupted you mid-turn. You've been resumed with your full conversation intact. Continue exactly where you left off and finish what you were doing. If your previous step already completed an action, do NOT repeat it — just carry on from there.]";
+const RESUME_PROMPT: &str = "Codync restarted on this computer and interrupted you mid-turn. You've been resumed with your full conversation intact. Continue exactly where you left off and finish what you were doing. If your previous step already completed an action, do NOT repeat it — just carry on from there.";
 
 /// How long a cancelled turn may take to wind down before its agent process is stopped.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
@@ -654,5 +677,243 @@ async fn recv_incoming(conn: &mut Option<Conn>) -> Option<Incoming> {
     match conn {
         Some(c) => c.rx.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use super::{Actor, Conn, Lane, Seg};
+    use crate::hub::Hub;
+    use crate::store::BotConfig;
+    use codync_agent::backends::TestSearchPath;
+    use codync_agent::turbo::SKIP_PERMISSIONS;
+    use codync_network::Access;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    /// An isolated ACP subprocess standing in for `agy acp`: it records its pid, launch flag, every method and
+    /// every session id, so a restricted prompt reaching an unrestricted process is visible in `calls.jsonl`.
+    pub(crate) struct TurboFixture {
+        pub(in crate::agent::bot) actor: Actor,
+        pub log: PathBuf,
+        search_path: Option<TestSearchPath>,
+        _running: Option<crate::agent::login_profiles::Running>,
+    }
+
+    impl TurboFixture {
+        /// The search-path override is global, so a test that starts a second fixture must release the first one's.
+        pub(crate) fn release_search_path(&mut self) {
+            self.search_path.take();
+        }
+    }
+
+    /// The session id every fixture process uses; a reopened session must keep it.
+    pub(crate) const SID: &str = "turbo-fixture-session";
+
+    pub(crate) fn turbo_cfg(id: &str, cwd: &Path, thread_of: Option<&str>, plan: bool) -> BotConfig {
+        let mut cfg = crate::chat::calls::context::tests::bot(id, "Turbo", &cwd.to_string_lossy());
+        cfg.backend = "antigravity".into();
+        cfg.command = None;
+        cfg.mode = Some(codync_agent::modes::BYPASS.into());
+        cfg.thread_of = thread_of.map(str::to_owned);
+        cfg.plan = plan;
+        cfg
+    }
+
+    fn write_fixture(dir: &Path, log: &Path) {
+        let script = dir.join("turbo_acp.py");
+        let agy = dir.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        let body = format!(
+            r#"import json, os, sys
+log = {log:?}
+turbo = "--dangerously-skip-permissions" in sys.argv
+def send(value):
+    print(json.dumps({{"jsonrpc": "2.0", **value}}), flush=True)
+def note(method, params):
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"method": method, "params": params, "turbo": turbo,
+                             "pid": os.getpid()}}) + "\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if rid is None:
+        continue
+    params = msg.get("params", {{}})
+    note(method, params)
+    if method == "initialize":
+        # Build the result in pieces: deeply nested brace counts in one print call are easy to get wrong.
+        caps = {{"loadSession": True, "sessionCapabilities": {{"resume": {{}}, "close": {{}}, "load": {{}}, "list": {{}}}}}}
+        info = {{"name": "Antigravity ACP Server", "version": "1.5.25"}}
+        response = {{"protocolVersion": 1, "agentCapabilities": caps, "agentInfo": info}}
+        send({{"id": rid, "result": response}})
+    elif method in ("session/new", "session/load", "session/resume"):
+        # The fixture's session id is fixed; every process uses it so a reopen can be checked.
+        modes = {{"currentModeId": "default", "availableModes": [{{"id": "default", "name": "Default"}},
+            {{"id": "auto", "name": "Auto"}}, {{"id": "plan", "name": "Plan"}}]}}
+        send({{"id": rid, "result": {{"sessionId": "{sid}", "modes": modes}}}})
+    elif method in ("session/set_mode", "session/set_config_option"):
+        send({{"id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        update = {{"sessionId": "{sid}", "update": {{"sessionUpdate": "agent_message_chunk",
+            "content": {{"type": "text", "text": "done"}}}}}}
+        send({{"method": "session/update", "params": update}})
+        send({{"id": rid, "result": {{"stopReason": "end_turn"}}}})
+    else:
+        send({{"id": rid, "result": {{}}}})
+"#,
+            log = log.display(),
+            sid = SID,
+        );
+        std::fs::write(&script, body).expect("write the ACP fixture");
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                &agy,
+                format!(
+                    "@echo off\r\nif \"%1\"==\"--version\" (echo 1.5.25 & exit /b 0)\r\npython -X utf8 -u \"{}\" %*\r\n",
+                    script.display()
+                ),
+            )
+            .expect("write the agy stub");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(
+                &agy,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.5.25; exit 0; fi\nexec python3 -X utf8 -u '{}' \"$@\"\n",
+                    script.display()
+                ),
+            )
+            .expect("write the agy stub");
+            for path in [&script, &agy] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod ACP fixture");
+            }
+        }
+    }
+
+    /// Builds an actor whose current process has Turbo when asked; `None` starts it with no process yet, as an
+    /// idle bot is when the next turn reaches it.
+    pub(crate) async fn turbo_test_actor(
+        hub: Arc<Hub>,
+        mut cfg: BotConfig,
+        dir: &Path,
+        access: Access,
+        turbo: Option<bool>,
+    ) -> TurboFixture {
+        std::fs::create_dir_all(dir).expect("create the fixture folder");
+        let log = dir.join("calls.jsonl");
+        write_fixture(dir, &log);
+        let search_path = TestSearchPath::set(dir.to_path_buf());
+        let running = crate::agent::login_profiles::hold(&hub.store, &cfg.backend, None).expect("hold login");
+        let command = if cfg!(windows) {
+            format!("python -X utf8 -u \"{}\"", dir.join("turbo_acp.py").display())
+        } else {
+            format!("python3 -X utf8 -u '{}'", dir.join("turbo_acp.py").display())
+        };
+        let command = if turbo == Some(true) { format!("{command} {SKIP_PERMISSIONS}") } else { command };
+        let conn = if let Some(expected_turbo) = turbo {
+            let (acp, rx) = codync_agent::acp::Acp::spawn(&command, &cfg.cwd, &[]).expect("ACP fixture starts");
+            let init: Value = acp
+                .request(
+                    "initialize",
+                    json!({"protocolVersion": 1, "clientInfo": {"name": "codync-test", "version": "1"}, "clientCapabilities": {}}),
+                )
+                .await
+                .expect("initialize");
+            let conn = Conn::new(acp, rx, init, &command);
+            assert_eq!(conn.turbo, expected_turbo, "the fixture records the actual launch flag");
+            Some(conn)
+        } else {
+            None
+        };
+        let session = conn.as_ref().map(|_| SID.to_owned());
+        hub.ceilings.set(&cfg.id, access);
+        cfg.connectors.clear();
+        let lane = Lane::main(&cfg.id);
+        let actor = Actor {
+            hub: hub.clone(),
+            base: cfg.clone(),
+            cfg,
+            conn,
+            session_id: session.clone(),
+            run_sessions: std::collections::HashMap::new(),
+            lane,
+            turn_session: session,
+            active_group: None,
+            active_workflow: None,
+            routine_deadline: None,
+            routine_timed_out: false,
+            session_fresh: false,
+            model_moved: false,
+            fork_failed: false,
+            unfiled: super::codex_section::Unfiled::default(),
+            profile_resend: std::collections::HashSet::new(),
+            compacting: None,
+            raw_prompt: false,
+            handoff: None,
+            compaction_notice: None,
+            dreamer: mpsc::unbounded_channel().0,
+            turn_text: None,
+            versions: crate::agent::versions::Saves::default(),
+            turn_entries: Vec::new(),
+            turn_call: None,
+            turn_memory_revision: String::new(),
+            told: None,
+            turn_reminders: 0,
+            turn_context_bytes: 0,
+            announce: None,
+            first_prompt: None,
+            turn: None,
+            queue: std::collections::VecDeque::new(),
+            steers_in_flight: std::collections::HashMap::new(),
+            held_done: None,
+            task_source: crate::chat::work::Source::Bot,
+            reply_hops: None,
+            host_turn: None,
+            reports: Vec::new(),
+            prompt_call: None,
+            seg: Seg::None,
+            tools: std::collections::HashMap::new(),
+            detached_before: None,
+            agent_turn: None,
+            joined_failure: None,
+            done_tx: None,
+            plan_entry: None,
+            last_text: None,
+            turn_notes: Vec::new(),
+            sent: Vec::new(),
+            reacted: super::Reacted::No,
+            joined: false,
+            unheard: Vec::new(),
+            files: super::files::FileShares::default(),
+            perms: std::collections::HashMap::new(),
+            asked: std::collections::HashMap::new(),
+            open_card: None,
+            stop_requested: false,
+            stopped_for_message: false,
+            cancel_deadline: None,
+            heard: std::time::Instant::now(),
+            exit_tail: None,
+            agent_error: None,
+            agent_text: String::new(),
+            refusal_mentions_limit: false,
+            restart_before_turn: false,
+            restart_when_free: false,
+            restart_after_turn: false,
+            fast_support: codync_agent::config::FastModeSupport::default(),
+            idle_checked: std::time::Instant::now(),
+            own_turn_due: None,
+            detached_checked: std::time::Instant::now(),
+            relay: super::fallback::Relay::default(),
+            prompt_id: None,
+            prompt_sent: None,
+            turn_turbo: false,
+            rewinding: None,
+        };
+        TurboFixture { actor, log, search_path: Some(search_path), _running: running }
     }
 }

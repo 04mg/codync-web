@@ -57,6 +57,8 @@ pub struct Bot {
     pub fast_support: String,
     /// Why the agent refused it.
     pub fast_issue: Option<String>,
+    /// Why side questions don't run for it on this computer (`sideUnavailable`): `/side`'s row says so.
+    pub side_unavailable: Option<String>,
     pub pinned: bool,
     /// The computer's lead bot (`chat::lead`), placed like any bot; `*` makes another bot the lead.
     pub lead: bool,
@@ -68,6 +70,8 @@ pub struct Bot {
     /// Its roster section; `None` for none (the host trims and checks the name).
     pub section: Option<String>,
     pub notify: bool,
+    /// Its own notification level; `None`: each device's.
+    pub notification_level: Option<crate::store::NotificationLevel>,
     pub computer: bool,
     /// It creates bots and changes any bot's setup (`chat::manage`); `None` from a host without it.
     pub manage_team: Option<bool>,
@@ -79,6 +83,19 @@ pub struct Bot {
     pub created_at: i64,
     /// The harness's own memory beside Codync's; `None` where the screen says nothing about it.
     pub harness_memory: Option<OwnMemory>,
+    /// Codync's own memory, which the user may turn off beside the harness's.
+    pub codync_memory: bool,
+    /// Memory keeps what the user says about themselves, not only the work.
+    pub remember_person: bool,
+    /// What the bot keeps about the user, as its switch and its memories make it (`chat::memory::person`).
+    pub remembering_person: bool,
+    /// Dreaming's own agent (`None`: the bot's), its model rule and models per agent, quiet minutes and messages a
+    /// run (`None`: the host's defaults).
+    pub dream_agent: Option<crate::store::Fallback>,
+    pub dream_model_rule: crate::store::DreamModelRule,
+    pub dream_models: BTreeMap<String, String>,
+    pub dream_idle_minutes: Option<u64>,
+    pub dream_batch: Option<u64>,
     /// When Codync summarizes its chat; `None` where it doesn't.
     pub compaction: Option<codync_mem::compaction::Threshold>,
     /// The sizes it may take; `None` until the agent has told its window.
@@ -93,6 +110,11 @@ pub struct Bot {
     pub thread_agent: Option<crate::store::Fallback>,
     /// The threads' fallbacks; `None`: the host has no Thread settings.
     pub thread_fallbacks: Option<Vec<crate::store::Fallback>>,
+    /// With Thread settings on, the threads' mode, Fast mode and compaction; `None`: the chat's (Fast mode: on the chat's
+    /// agent only).
+    pub thread_mode: Option<String>,
+    pub thread_fast_mode: Option<bool>,
+    pub thread_compaction: Option<codync_mem::compaction::Threshold>,
     /// The fallback agent it's on now; `None` on its own.
     pub agent_step: Option<String>,
     /// The login profile of that agent the step runs on; `None`: its default one.
@@ -125,6 +147,10 @@ pub struct Bot {
     pub last_at: i64,
     /// A group chat: several bots and the user, no agent of its own.
     pub group: bool,
+    /// The group is two bots' conversation: not listed, opened from the line in either one's chat.
+    pub conversation: bool,
+    /// A conversation's other side when it isn't a bot here: its id (its entries' author) and name.
+    pub peer: Option<(String, String)>,
     pub members: Vec<String>,
     /// Where the running turn talks: a chat (`None` = its own).
     pub working_chat: Option<String>,
@@ -160,6 +186,18 @@ pub struct Bot {
     pub shared_folders: BTreeMap<String, Vec<String>>,
     /// How its default project's agent config reaches the chat; `None` without one (or from an older host).
     pub project_settings: Option<ProjectSettings>,
+    /// Why its chat has no plan mode on this computer (`planUnavailable`); `None` where it has, and from an older host.
+    pub plan_unavailable: Option<PlanUnavailable>,
+}
+
+/// Why a bot's chat has no plan mode here (`planUnavailable`): the OS sandbox can't hold its agent in its folder.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PlanUnavailable {
+    /// Why, for analytics (`agent`, `computer`, `temp_folder`, `agent_folder`, `data_folder`); one this terminal doesn't know reads
+    /// as `other`.
+    pub reason: crate::analytics::reported::PlanReason,
+    /// What the user reads, the host's words: "Plan mode isn't available here: …".
+    pub text: String,
 }
 
 /// A login of a bot's chain (an agent on one of its login profiles, or none: its default one) that rests
@@ -313,6 +351,7 @@ impl Bot {
             fast_mode: v["fastMode"].as_bool().unwrap_or(false),
             fast_support: v["fastModeSupport"].as_str().unwrap_or("unknown").to_owned(),
             fast_issue: v["fastModeIssue"].as_str().map(str::to_owned),
+            side_unavailable: v["sideUnavailable"].as_str().map(str::to_owned),
             pinned: v["pinned"].as_bool().unwrap_or(false),
             lead: v["lead"] == true,
             position: v["position"].as_i64().unwrap_or(0),
@@ -320,6 +359,7 @@ impl Bot {
             plain: v["plain"] == true,
             section: v["section"].as_str().map(str::to_owned),
             notify: v["notify"].as_bool().unwrap_or(true),
+            notification_level: serde_json::from_value(v["notificationLevel"].clone()).ok(),
             computer: v["computer"].as_bool().unwrap_or(false),
             manage_team: v["manageTeam"].as_bool(),
             offered_to_network: v["offeredToNetwork"].as_bool(),
@@ -330,6 +370,14 @@ impl Bot {
                 .as_bool()
                 .map(OwnMemory::Switch)
                 .or_else(|| (v["harnessMemoryShared"] == true).then_some(OwnMemory::Shared)),
+            codync_memory: v["codyncMemory"].as_bool().unwrap_or(true),
+            remember_person: v["rememberPerson"].as_bool().unwrap_or(true),
+            remembering_person: v["rememberingPerson"].as_bool().or(v["rememberPerson"].as_bool()).unwrap_or(true),
+            dream_agent: serde_json::from_value(v["dreamAgent"].clone()).ok().flatten(),
+            dream_model_rule: serde_json::from_value(v["dreamModelRule"].clone()).unwrap_or_default(),
+            dream_models: serde_json::from_value(v["dreamModels"].clone()).unwrap_or_default(),
+            dream_idle_minutes: v["dreamIdleMinutes"].as_u64(),
+            dream_batch: v["dreamBatch"].as_u64(),
             compaction: serde_json::from_value(v["compaction"].clone()).ok().flatten(),
             compaction_sizes: serde_json::from_value(v["compactionTokens"].clone()).ok().flatten(),
             agent_compact_size: v["agentCompactSize"].as_u64(),
@@ -337,6 +385,9 @@ impl Bot {
             self_fallbacks: v["selfFallbacks"].as_bool().unwrap_or(true),
             thread_agent: serde_json::from_value(v["threadAgent"].clone()).ok().flatten(),
             thread_fallbacks: serde_json::from_value(v["threadFallbacks"].clone()).ok(),
+            thread_mode: v["threadMode"].as_str().map(str::to_owned),
+            thread_fast_mode: v["threadFastMode"].as_bool(),
+            thread_compaction: serde_json::from_value(v["threadCompaction"].clone()).ok().flatten(),
             agent_step: v["agentStep"]["agent"].as_str().map(str::to_owned),
             step_login_profile: v["agentStep"]["loginProfile"].as_str().map(str::to_owned),
             step: v["agentStep"]["step"].as_u64().and_then(|s| usize::try_from(s).ok()),
@@ -378,6 +429,11 @@ impl Bot {
             last_message: s("lastMessage"),
             last_at: v["lastAt"].as_i64().unwrap_or(0),
             group: v["kind"] == "group",
+            conversation: v["conversation"].is_object(),
+            peer: v["conversation"]["peer"]["id"]
+                .as_str()
+                .zip(v["conversation"]["peer"]["name"].as_str())
+                .map(|(id, name)| (id.to_owned(), name.to_owned())),
             members: strs(&v["members"]),
             working_chat: v["workingChat"].as_str().map(str::to_owned),
             work: WorkTask::list(&v["work"]),
@@ -394,6 +450,7 @@ impl Bot {
             worktree_mode: serde_json::from_value(v["worktreeMode"].clone()).ok(),
             shared_folders: serde_json::from_value(v["sharedFolders"].clone()).unwrap_or_default(),
             project_settings: ProjectSettings::parse(&v["projectSettings"]),
+            plan_unavailable: PlanUnavailable::deserialize(&v["planUnavailable"]).ok(),
         })
     }
 

@@ -22,6 +22,24 @@ class WorkTest {
         assertEquals("site", bot(""","cwd":"/p/site/"""").folderName)
     }
 
+    @Test fun `a thread's permissions decode as the host sends them, and as nothing from an older host`() {
+        val tasks = work("""[{"id":"a","status":"working","permissions":{"mode":"agent-full-access"}},
+            {"id":"b","status":"working","permissions":{"mode":null,"own":true}},{"id":"c","status":"working"}]""")
+        assertEquals(ThreadPermissions("agent-full-access"), tasks[0].permissions)
+        assertEquals(ThreadPermissions(null, own = true), tasks[1].permissions)
+        assertNull(tasks[2].permissions)
+    }
+
+    @Test fun `a thread's Fast mode and summarizing decode as the host sends them, and as off and none from an older host`() {
+        val tasks = work("""[{"id":"a","status":"working","fastMode":true,"compaction":"early"},
+            {"id":"b","status":"working","fastMode":false,"compaction":120000},
+            {"id":"c","status":"working","fastMode":"yes","compaction":{"odd":1}},{"id":"d","status":"working"}]""")
+        assertEquals(listOf(true, false, false, false), tasks.map { it.fastMode })
+        assertEquals(listOf(Compaction.Early, Compaction.Tokens(120_000), Compaction.Off, null), tasks.map { it.compaction })
+        val mirrored = HostClient.decode(Json.parseToJsonElement(WireJson.encodeToString(Bot.serializer(), bot(""","work":[]""").copy(work = tasks))).jsonObject)
+        assertEquals("they survive the mirror's copy", tasks, mirrored.work)
+    }
+
     @Test fun `a bot's work decodes, and survives the mirror's copy`() {
         val bot = bot(""","maxThreads":4,"work":[
             {"id":"w1","title":"Fix login","status":"working","activity":"Reading","thread":"thread-1","wait":null,"cutIn":false,"createdAt":3,"startedAt":5,"endedAt":null,"result":"","brief":"x"},
@@ -68,7 +86,7 @@ class WorkTest {
         assertEquals(emptyList<WorkTask>(), bot().work)
         assertNull(bot().maxThreads)
         assertNull(BotDraft.from(bot()).maxThreads)
-        assertFalse("maxThreads" in BotDraft.from(bot()).body())
+        assertFalse("maxThreads" in BotDraft.from(bot()).body(null))
     }
 
     @Test fun `work this app can't read never loses the bot`() {
@@ -112,9 +130,10 @@ class WorkTest {
         assertEquals(listOf(false, false), old.map { it.pinned })
     }
 
-    @Test fun `the ceiling stays within one to six, and one this app can't read is none`() {
+    @Test fun `the ceiling stays within one to 99, and one this app can't read is none`() {
         assertEquals(1, bot(""","maxThreads":0""").maxThreads)
-        assertEquals(6, bot(""","maxThreads":9""").maxThreads)
+        assertEquals(9, bot(""","maxThreads":9""").maxThreads)
+        assertEquals(MAX_THREADS, bot(""","maxThreads":500""").maxThreads)
         assertEquals(3, bot(""","maxThreads":3.0""").maxThreads)
         for (malformed in listOf("\"3\"", "true", "[3]", "{}")) assertNull(malformed, bot(""","maxThreads":$malformed""").maxThreads)
     }
@@ -123,10 +142,8 @@ class WorkTest {
         val unlimited = bot(""","maxThreads":null""")
         assertEquals(UNLIMITED_THREADS, unlimited.maxThreads)
         assertNull("no field: a host before the box", bot().maxThreads)
-        assertEquals(JsonNull, BotDraft.from(unlimited).body()["maxThreads"])
+        assertEquals(JsonNull, BotDraft.from(unlimited).body(null)["maxThreads"])
         assertEquals(UNLIMITED_THREADS, BotDraft.from(unlimited).rebased(BotDraft.from(unlimited), BotDraft.from(unlimited)).maxThreads)
-        assertEquals(listOf(MAX_THREADS + 1, 6), listOf(threadsStep(UNLIMITED_THREADS), threadsStep(6)))
-        assertEquals(listOf(UNLIMITED_THREADS, 6), listOf(threadsOfStep(MAX_THREADS + 1), threadsOfStep(6)))
         val busy = listOf("a", "b", "c", "d").map { task(it, WorkStatus.Working) } + task("w", WorkStatus.Waiting)
         val sections = workSections(busy, UNLIMITED_THREADS)
         assertEquals(listOf<Int?>(null, 0), listOf(sections.atOnce, sections.free))
@@ -135,7 +152,7 @@ class WorkTest {
 
     @Test fun `the ceiling is saved with the bot's other settings`() {
         val draft = BotDraft.from(bot(""","maxThreads":3""")).copy(maxThreads = 5)
-        assertEquals("5", draft.body().getValue("maxThreads").toString())
+        assertEquals("5", draft.body(null).getValue("maxThreads").toString())
     }
 
     @Test fun `tasks fall into threads, the box and recent, in the order their rows show`() {
@@ -257,20 +274,20 @@ class WorkTest {
     @Test fun `slowing down near the usage limit is the bot's setting, never sent to a host without it`() {
         assertNull(bot().slowNearLimit)
         assertNull(BotDraft.from(bot()).slowNearLimit)
-        assertFalse("slowNearLimit" in BotDraft.from(bot()).body())
+        assertFalse("slowNearLimit" in BotDraft.from(bot()).body(null))
         val slow = bot(""","slowNearLimit":true""")
         assertEquals(true, slow.slowNearLimit)
-        assertEquals("false", BotDraft.from(slow).copy(slowNearLimit = false).body().getValue("slowNearLimit").toString())
+        assertEquals("false", BotDraft.from(slow).copy(slowNearLimit = false).body(null).getValue("slowNearLimit").toString())
         val base = BotDraft.from(slow)
         assertEquals(false, base.rebased(base, BotDraft.from(bot(""","slowNearLimit":false"""))).slowNearLimit)
     }
 
     @Test fun `a bot's usage brakes and their percents are saved only to a host that has them`() {
         val old = BotDraft.from(bot())
-        assertFalse(listOf("pauseNearLimit", "pauseNearLimitPercent", "slowNearLimitPercent").any { it in old.body() })
+        assertFalse(listOf("pauseNearLimit", "pauseNearLimitPercent", "slowNearLimitPercent").any { it in old.body(null) })
         val brakes = bot(""","slowNearLimit":false,"slowNearLimitPercent":75,"pauseNearLimit":false,"pauseNearLimitPercent":90""")
         assertEquals(listOf<Any?>(false, 90, 75), listOf(brakes.pauseNearLimit, brakes.pauseNearLimitPercent, brakes.slowNearLimitPercent))
-        val body = BotDraft.from(brakes).copy(pauseNearLimit = true, pauseNearLimitPercent = 80).body()
+        val body = BotDraft.from(brakes).copy(pauseNearLimit = true, pauseNearLimitPercent = 80).body(null)
         assertEquals(listOf("true", "80"), listOf(body.getValue("pauseNearLimit").toString(), body.getValue("pauseNearLimitPercent").toString()))
     }
 
@@ -365,20 +382,20 @@ class WorkTest {
         assertFalse(bot.isGitProject("/p/new"))
         val draft = BotDraft.from(bot)
         assertEquals(WorktreeMode.SideBySide, draft.worktreeMode)
-        fun sent(edit: BotDraft) = edit.body().let { body -> assertFalse("cwd" in body); body.getValue("projects").toString() }
+        fun sent(edit: BotDraft) = edit.body(null).let { body -> assertFalse("cwd" in body); body.getValue("projects").toString() }
         assertEquals("""["/p/app","/p/docs","/p/new"]""", sent(draft.withProject("/p/new")))
         assertEquals("""["/p/app","/p/docs"]""", sent(draft.withProject("/p/docs")))
         assertEquals("""["/p/docs"]""", sent(draft.withoutProject("/p/app")))
         assertEquals("""["/p/docs","/p/app"]""", sent(draft.withDefaultProject("/p/docs")))
         assertEquals("[]", sent(draft.withoutProject("/p/app").withoutProject("/p/docs")))
-        assertEquals("\"always\"", draft.copy(worktreeMode = WorktreeMode.Always).body().getValue("worktreeMode").toString())
-        assertEquals("\"off\"", draft.copy(worktreeMode = WorktreeMode.Off).body().getValue("worktreeMode").toString())
+        assertEquals("\"always\"", draft.copy(worktreeMode = WorktreeMode.Always).body(null).getValue("worktreeMode").toString())
+        assertEquals("\"off\"", draft.copy(worktreeMode = WorktreeMode.Off).body(null).getValue("worktreeMode").toString())
         // A new bot on such a host sends the projects it was given, and no mode (the host's default).
-        val created = BotDraft(name = "New").withProject("/p/app").body()
+        val created = BotDraft(name = "New").withProject("/p/app").body(null)
         assertEquals("""["/p/app"]""", created.getValue("projects").toString())
         assertFalse("worktreeMode" in created || "cwd" in created)
         // An older host has neither: its cwd goes as before, and a mode this app doesn't know is none.
-        val old = BotDraft.from(bot(""","cwd":"/p/app","threadWorktrees":true""")).body()
+        val old = BotDraft.from(bot(""","cwd":"/p/app","threadWorktrees":true""")).body(null)
         assertFalse("projects" in old || "worktreeMode" in old)
         assertEquals("\"/p/app\"", old.getValue("cwd").toString())
         assertNull(BotDraft.from(bot(""","projects":[],"worktreeMode":"later"""")).worktreeMode)
@@ -389,7 +406,7 @@ class WorkTest {
             "sharedFolders":{"/p/app":["node_modules"]}""")
         val draft = BotDraft.from(bot)
         assertEquals(listOf("node_modules"), draft.sharedFolders("/p/app"))
-        fun sent(edit: BotDraft) = edit.body().getValue("sharedFolders").toString()
+        fun sent(edit: BotDraft) = edit.body(null).getValue("sharedFolders").toString()
         assertEquals("""{"/p/app":["node_modules",".cache/pip"]}""", sent(draft.withSharedFolder("/p/app", " .cache/pip/ ")))
         assertEquals("""{"/p/app":["node_modules"],"/p/docs":["vendor"]}""", sent(draft.withSharedFolder("/p/docs", "vendor")))
         for (refused in listOf("", "node_modules", "./node_modules", "/abs", "C:\\x", "../up", "a/../b")) assertEquals(draft, draft.withSharedFolder("/p/app", refused))
@@ -397,7 +414,7 @@ class WorkTest {
         assertEquals("{}", sent(draft.withoutSharedFolder("/p/app", "node_modules")))
         assertEquals("{}", sent(draft.withoutProject("/p/app")))
         // A host before shared folders has none: nothing goes.
-        assertFalse("sharedFolders" in BotDraft.from(bot(""","projects":[],"worktreeMode":"off"""")).body())
+        assertFalse("sharedFolders" in BotDraft.from(bot(""","projects":[],"worktreeMode":"off"""")).body(null))
     }
 
     @Test fun `only the bot's own work in one of its seats gives way to a task that cuts in`() {
@@ -423,11 +440,11 @@ class WorkTest {
         assertTrue(bot.gitRepo)
         // A worktree this app can't read (no branch) is none; the task still shows.
         assertEquals(listOf(Worktree("codync/fix-login", "/w/a"), null, null, null, Worktree("codync/e")), bot.work.map { it.worktree })
-        assertEquals("false", BotDraft.from(bot).copy(threadWorktrees = false).body().getValue("threadWorktrees").toString())
+        assertEquals("false", BotDraft.from(bot).copy(threadWorktrees = false).body(null).getValue("threadWorktrees").toString())
         // An older host has neither: no switch, and a save leaves it out.
         assertNull(bot().threadWorktrees)
         assertFalse(bot().gitRepo)
-        assertFalse("threadWorktrees" in BotDraft.from(bot()).body())
+        assertFalse("threadWorktrees" in BotDraft.from(bot()).body(null))
     }
 
     @Test fun `a host before 2_57 says needsInput and error, read as needsYou and failed, stored rows too`() {
@@ -575,6 +592,13 @@ class WorkTest {
         assertEquals(ThreadTranscript(null, emptyList()), threadTranscript(emptyList()))
     }
 
+    @Test fun `another thread's message names its sender and is never what the thread was told`() {
+        val sibling = Entry("e1", 1, "thread-1", 1, "user", data = Json.parseToJsonElement(
+            """{"text":"I split auth.rs.","from":"host","fromThread":{"taskId":"t7","title":"Refactor"}}""").jsonObject)
+        assertEquals("Refactor", sibling.fromThreadTitle)
+        assertEquals(ThreadTranscript(null, listOf(sibling)), threadTranscript(listOf(sibling)))
+    }
+
     @Test fun `what the chat passed on is quoted in the thread, never queued over its composer`() {
         fun entry(id: String, data: String) =
             Entry(id, id.drop(1).toLong(), "thread-1", 1, "user", data = Json.parseToJsonElement(data).jsonObject)
@@ -681,7 +705,8 @@ class WorkTest {
         val working = task("b", WorkStatus.Working)
         assertNull("Stop is the composer's", quickAction(working, listOf(working), null))
         assertTrue(failed.canRename)
-        assertFalse(failed.copy(source = WorkSource(SourceKind.Routine, "r")).canRename)
+        assertTrue("a routine's run, as any thread", failed.copy(source = WorkSource(SourceKind.Routine, "r")).canRename)
+        assertFalse(failed.copy(source = WorkSource(SourceKind.Request)).canRename)
     }
 
     @Test fun `a box held for usage says so`() {

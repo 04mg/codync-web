@@ -35,9 +35,16 @@ public struct EntryData: Codable, Hashable, Sendable {
     public var status: String?
     /// user: taken back while it waited (`unqueue`): it never went out, and no view reads it (`BotStore.chat`).
     public var removed: Bool?
+    /// user: a queued message Send now handed to the agent, which hasn't said yet whether it takes it: its buttons wait.
+    public var steering: Bool?
     public var clientNonce: String?
     public var title: String?
     public var toolKind: String?
+    /// tool and permission: the call in words, for one of an MCP server's tools (host 2.58.3+); nil for a command or a
+    /// file, which keep `title` (docs/features/chat-messages.md, "Tool calls").
+    public var tool: ToolLabel?
+    /// tool and permission: the call's arguments, secrets hidden and long values cut by the host.
+    public var input: JSONValue?
     /// tool: whether it's the bot's own bookkeeping (composing its message, keeping its memory), left out of the
     /// working steps; `nil` from a host older than 2.25.0.
     public var bookkeeping: Bool?
@@ -59,18 +66,20 @@ public struct EntryData: Codable, Hashable, Sendable {
     /// decision: `false` when only an option answers it (an agent's own question); missing: own words answer it too.
     public var ownWords: Bool?
     public var selected: String?
+    /// decision: the bot's chat answered a thread's card for the user, on their word in their message `message`.
+    public var forUser: ForUser?
+    /// permission, decision: the last host's card, expired as the host restarted, whose request the agent sent again
+    /// to the next one: its new card is below.
+    public var askedAgain: Bool?
     public var command: String?
     public var detail: String?
     public var cwd: String?
     public var entries: [PlanItem]?
     /// notice: info | error
     public var style: String?
-    /// Structured conversation data added to the existing team-tool notice.
-    public var botMessage: BotMessage?
+    /// notice: a request between two bots, opening their conversation.
+    public var conversation: ConversationLink?
     public var heading: String?
-    public var delegationId: String?
-    public var sourceBotId: String?
-    public var targetBotId: String?
     /// The bot that wrote it (a group shows who spoke).
     public var author: String?
     /// user: the message it replies to, as the computer quoted it.
@@ -94,6 +103,8 @@ public struct EntryData: Codable, Hashable, Sendable {
     public var pasted: [String]?
     /// user: `voice` when a call's voice model wrote it for the user (`send_to_bot`).
     public var from: String?
+    /// user, in a thread: the thread that sent it.
+    public var fromThread: ThreadSender?
     /// notice: what was said on a realtime call, oldest first.
     public var transcript: [CallLine]?
     /// agent: an artifact card, the bot's artifact as published then (the newest version shows).
@@ -175,6 +186,45 @@ public struct ReplyQuote: Codable, Hashable, Sendable {
     }
 }
 
+/// A tool call in words (`tool` on a tool or permission entry): the host reads every way an agent names an MCP tool.
+/// It decodes whatever a newer host sends: a missing field is empty, and `icon` stays a string.
+public struct ToolLabel: Codable, Hashable, Sendable {
+    /// The server as Codync names it (`chat`), or the outside one's.
+    public var server: String
+    public var name: String
+    /// An English sentence the apps translate through their `{token}` phrases ("Add task: Fix login").
+    public var title: String
+    /// What its symbol stands for (`task`, `workflow`, `mcp`, …).
+    public var icon: String
+    /// An outside service's domain, for its logo.
+    public var site: String?
+
+    public init(server: String, name: String, title: String, icon: String, site: String? = nil) {
+        self.server = server
+        self.name = name
+        self.title = title
+        self.icon = icon
+        self.site = site
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        server = (try? c.decodeIfPresent(String.self, forKey: .server)) ?? ""
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        icon = (try? c.decodeIfPresent(String.self, forKey: .icon)) ?? "mcp"
+        site = try? c.decodeIfPresent(String.self, forKey: .site)
+    }
+}
+
+public extension EntryData {
+    /// The call's arguments as name and value rows, by name; nil when it kept none.
+    var toolParams: [(name: String, value: String)]? {
+        guard case let .object(map)? = input, !map.isEmpty else { return nil }
+        return map.keys.sorted().map { ($0, map[$0]?.text ?? "") }
+    }
+}
+
 /// A memory line from an older host, known only to keep it out of the chat.
 public struct MemoryLine: Codable, Hashable, Sendable {}
 
@@ -233,6 +283,11 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
 }
 
 
+/// Who answered a thread's choice card for the user (`forUser`): the user's message that gave the bot their answer.
+public struct ForUser: Codable, Hashable, Sendable {
+    public var message: String?
+}
+
 /// A choice card's (`request_decision`) lifecycle, as the host writes it in `status`.
 public enum DecisionStatus: String, Sendable {
     case pending, answered, expired
@@ -246,6 +301,22 @@ public extension EntryData {
     /// A choice card takes the user's own words: not a thread's, nor one only an option answers.
     var takesOwnWords: Bool { !isFromThread && ownWords != false }
 
+    /// What a decided choice card says: the option picked (marked when the bot answered it for the user), or that
+    /// it went unanswered.
+    var decisionOutcome: String {
+        guard decisionStatus == .answered else {
+            return askedAgain == true ? L10n.tr("Asked again below") : L10n.tr("No answer — the bot moved on")
+        }
+        let chosen = selected ?? L10n.tr("Answered")
+        return forUser == nil ? chosen : "\(chosen) · \(L10n.tr("Answered for you"))"
+    }
+
     /// A choice card's status; nil for a value this app doesn't know.
     var decisionStatus: DecisionStatus? { status.flatMap(DecisionStatus.init(rawValue:)) }
+}
+
+/// The thread that sent a message to another thread of its bot: its task's id and title.
+public struct ThreadSender: Codable, Hashable, Sendable {
+    public var taskId: String
+    public var title: String
 }

@@ -1,31 +1,65 @@
-//! Bot memory ([design](../../../../docs/design/bot-memory.md)): it records the person, not the work, in Markdown
-//! files the bot keeps itself. The rules (checks, who wrote what, the opening, dreaming) live in the `codync_mem`
+//! Bot memory ([design](../../../../docs/design/bot-memory.md)): it records what makes the bot better next time (how
+//! the user wants work done, decisions, fixes, the person), in Markdown files the bot keeps itself. The rules (checks, who wrote what, the opening, dreaming) live in the `codync_mem`
 //! crate; this module runs them in the host: the files on disk, the session opening, the bot's memory tools, the
-//! apps' read-only view, dreaming, and the one-time moves from the memory Codync kept before.
+//! apps' view and the user's own edits there, dreaming, and the one-time moves from the memory Codync kept before.
 
 mod api;
+mod claude_import;
 mod dates;
 mod dream;
+mod edit_api;
 mod file_api;
 mod file_tools;
 pub mod files;
 mod import;
+mod projects;
 mod tools;
 pub mod turns;
 
 pub use api::call;
 pub use dates::ymd;
-pub use dream::{DreamEvent, spawn_dreamer};
+pub use dream::{BATCH as DREAM_BATCH, DreamEvent, IDLE_MINUTES as DREAM_IDLE_MINUTES, spawn_dreamer};
 pub use import::{add_facts, import_old_memory};
-pub use tools::READS as MEMORY_READS;
-pub use tools::{INSTRUCTIONS, call as tool_call, tools};
+pub use tools::{INSTRUCTIONS, MEMORY_OFF, call as tool_call, tools};
+
+use rusqlite::OptionalExtension;
 
 use crate::hub::Hub;
+use crate::prompt::{Element, Tag};
 use crate::store::{BotConfig, Store};
 
 /// Whether a bot uses the memory all bots share: unless the user turned it off, it does.
 pub fn shared(cfg: &BotConfig) -> bool {
     cfg.shared_memory.unwrap_or(true)
+}
+
+/// Whether the bot uses Codync's memory: unless the user kept only its harness's own (`BotConfig::codync_memory`).
+/// Off, it gets no memory in its instructions, no memory tools or folders, and doesn't dream; its files stay.
+pub fn on(cfg: &BotConfig) -> bool {
+    cfg.codync_memory || !crate::agent::own_memory::kept(cfg)
+}
+
+/// [`on`] for the bot as saved, not as a fallback agent runs it (`agent::fallback::on` swaps in an agent that may
+/// have no memory switch): the same answer its memory tools and dreaming give.
+pub fn on_as_saved(store: &Store, cfg: &BotConfig) -> bool {
+    store.bot(&cfg.id).ok().flatten().map_or_else(|| on(cfg), |row| on(&row.config))
+}
+
+/// Whether memory keeps what the user says about themselves, beside the work (`BotConfig::remember_person`). In
+/// Codync's memory that lives only in the memory every bot shares, so a bot that doesn't use it keeps only the work.
+pub fn person(cfg: &BotConfig) -> bool {
+    cfg.remember_person && (shared(cfg) || !on(cfg))
+}
+
+/// What the instructions add when the bot keeps nothing about the user as a person.
+const WORK_ONLY: &str = "Remembering things about the user is off for this bot: keep only the work (how they want it \
+done, decisions and fixes, where things are), and save nothing about them as a person (who they are, their people, \
+health, preferences outside the work).";
+
+/// What the instructions say when the user turned remembering things about them off, for whichever memory the bot
+/// keeps (Codync's or its harness's own); none while it's on.
+pub fn work_only(cfg: &BotConfig) -> Option<&'static str> {
+    (!person(cfg)).then_some(WORK_ONLY)
 }
 
 /// The memory section of a bot's instructions: each `MEMORY.md` it sees, then the index of its notes.
@@ -37,7 +71,8 @@ pub fn opening(store: &Store, cfg: &BotConfig) -> String {
             String::new()
         }
     };
-    format!("{memory}\n\n{}\n{UPDATES}", files::index(store, cfg))
+    let work_only = work_only(cfg).map(|line| format!("\n\n{line}")).unwrap_or_default();
+    format!("{memory}{work_only}\n\n{}\n\n{UPDATES}", files::index(store, cfg, None))
 }
 
 /// How a session hears of memory changed elsewhere after its opening (`change_notice`).
@@ -87,13 +122,56 @@ fn flag(store: &Store, bot: &str, revision: i64) -> anyhow::Result<()> {
 /// The user turned the shared memory on or off for `cfg`: each of its sessions hears so on its next message, as its
 /// instructions say otherwise until they are rendered again.
 pub fn shared_switched(hub: &Hub, cfg: &BotConfig) {
-    let note = if shared(cfg) { SHARED_ON } else { SHARED_OFF };
-    let sessions = opening_key(&cfg.id, "");
-    for key in hub.store.kv_prefix(&sessions) {
-        add_note(&hub.store, &cfg.id, &key[sessions.len()..], note.to_owned());
-    }
+    tell_sessions(hub, cfg, if shared(cfg) { SHARED_ON } else { SHARED_OFF });
     changed(hub, Some(&cfg.id));
 }
+
+/// The user turned remembering things about them on or off for `cfg`: each of its sessions hears so on its next
+/// message.
+pub fn person_switched(hub: &Hub, cfg: &BotConfig) {
+    let note = if person(cfg) { PERSON_ON } else { WORK_ONLY };
+    tell_sessions(hub, cfg, note);
+}
+
+/// The user turned Codync's memory on or off for `cfg`, beside its harness's own: each of its sessions hears so on
+/// its next message, and the agent starts again without or with the memory tools (`agent::bot::queue`).
+pub fn codync_switched(hub: &Hub, cfg: &BotConfig) {
+    let note = if on(cfg) { CODYNC_ON } else { CODYNC_OFF };
+    tell_sessions(hub, cfg, note);
+    changed(hub, Some(&cfg.id));
+}
+
+fn tell_sessions(hub: &Hub, cfg: &BotConfig, note: &str) {
+    let sessions = opening_key(&cfg.id, "");
+    for key in hub.store.kv_prefix(&sessions) {
+        // Its instructions still say otherwise, so it is kept to be told again after a compaction (`compacted`).
+        // Only each switch's latest state is kept, so a compaction never tells an older one after it.
+        edit_notes(&hub.store, &cfg.id, &key[sessions.len()..], |waiting, switched| {
+            waiting.push(note.to_owned());
+            switched.retain(|n| !same_switch(n, note));
+            switched.push(note.to_owned());
+        });
+    }
+}
+
+/// The two states of each switch a session is told of.
+const SWITCHES: [[&str; 2]; 3] = [[SHARED_ON, SHARED_OFF], [PERSON_ON, WORK_ONLY], [CODYNC_ON, CODYNC_OFF]];
+
+/// Whether notes `a` and `b` are states of the same switch.
+fn same_switch(a: &str, b: &str) -> bool {
+    SWITCHES.iter().any(|pair| pair.contains(&a) && pair.contains(&b))
+}
+
+fn is_switch(note: &str) -> bool {
+    SWITCHES.iter().any(|pair| pair.contains(&note))
+}
+
+const PERSON_ON: &str = "Remembering things about the user is on again for you: what they tell you about themselves \
+goes in memory too (in Codync's, only the memory all their bots share), beside the work.";
+const CODYNC_ON: &str = "Codync's memory is on again for you: its MEMORY.md, notes and memory tools are yours to use. \
+Read MEMORY.md if it matters now.";
+const CODYNC_OFF: &str = "Codync's memory is now off for you: your engine's own memory is your memory. The Codync \
+memory in your instructions no longer applies; don't use or change it.";
 
 const SHARED_ON: &str = "Shared memory is now on for you: the shared MEMORY.md and notes, what all bots who share it \
 know about the user, are yours to read and keep. Read shared MEMORY.md if it matters now.";
@@ -142,18 +220,40 @@ pub fn put_back(store: &Store, bot: &str, session: &str, file: &str, why: &str) 
     add_note(store, bot, session, format!("Your change to {file} was put back: {why}"));
 }
 
-fn add_note(store: &Store, bot: &str, session: &str, note: String) {
-    let key = note_key(bot, session);
-    let mut notes = notes(store, &key);
-    notes.push(note);
-    let value = serde_json::to_string(&notes).expect("notes are plain strings");
-    if let Err(error) = store.kv_set(&key, &value) {
-        tracing::warn!(bot, error = format!("{error:#}"), "couldn't keep a memory note for the bot");
-    }
+/// The switches a session was told of since it opened.
+fn switched_key(bot: &str, session: &str) -> String {
+    format!("memory.switched.{bot}.{session}")
 }
 
-fn notes(store: &Store, key: &str) -> Vec<String> {
-    store.kv_get(key).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+fn add_note(store: &Store, bot: &str, session: &str, note: String) {
+    edit_notes(store, bot, session, |waiting, _| waiting.push(note));
+}
+
+/// Changes a session's waiting notes and its switch ledger in one transaction: `updateBot` saving a switch, a
+/// compaction rebuilding the notes and a message taking them run apart, and none may lose another's change.
+fn edit_notes(store: &Store, bot: &str, session: &str, edit: impl FnOnce(&mut Vec<String>, &mut Vec<String>)) {
+    let keys = [note_key(bot, session), switched_key(bot, session)];
+    let saved = store.with_immediate(|tx| {
+        let read = |key: &str| -> anyhow::Result<Vec<String>> {
+            let value: Option<String> =
+                tx.query_row("SELECT v FROM kv WHERE k = ?1", [key], |r| r.get(0)).optional()?;
+            Ok(value.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
+        };
+        let (mut waiting, mut switched) = (read(&keys[0])?, read(&keys[1])?);
+        edit(&mut waiting, &mut switched);
+        for (key, list) in keys.iter().zip([waiting, switched]) {
+            if list.is_empty() {
+                tx.execute("DELETE FROM kv WHERE k = ?1", [key])?;
+            } else {
+                let value = serde_json::to_string(&list).expect("notes are plain strings");
+                tx.execute("INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2", [key, &value])?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        tracing::warn!(bot, error = format!("{error:#}"), "couldn't keep a memory note for the bot");
+    }
 }
 
 /// The most files a notice names; more are counted.
@@ -186,25 +286,25 @@ pub struct Due {
 
 /// Before the session's next message: its changes that were put back, and, when memory changed since the session
 /// last heard, one line naming the files that changed. Never their content: the bot reads the files when it
-/// matters, and a compaction renders the whole memory into its instructions again.
+/// matters. After a compaction it names them again (`compacted`).
 pub fn change_notice(store: &Store, cfg: &BotConfig, session: &str) -> Option<Due> {
     let revision = current_revision(store, &cfg.id);
     let heard = store.kv_get(&announced_key(&cfg.id, session)).unwrap_or_default();
     let moved = !revision.is_empty() && heard != revision;
-    let key = note_key(&cfg.id, session);
-    let mut parts = notes(store, &key);
+    let mut parts = Vec::new();
+    edit_notes(store, &cfg.id, session, |waiting, _| parts = std::mem::take(waiting));
     if !moved && parts.is_empty() {
         return None;
     }
-    if !parts.is_empty() {
-        let _ = store.kv_delete(&key);
-    }
-    let changed = if moved { changed_since(store, cfg, &heard) } else { Vec::new() };
+    // With Codync's memory off the bot has none of its files to read: only the notes put back go out.
+    let changed = if moved && on(cfg) { changed_since(store, cfg, &heard) } else { Vec::new() };
     let notice = moved.then_some(if changed.is_empty() { Notice::Unchanged } else { Notice::Sent });
     if !changed.is_empty() {
         parts.push(hint(&changed));
     }
-    let text = (!parts.is_empty()).then(|| format!("<memory_update>\n{}\n</memory_update>", parts.join("\n")));
+    // The notes carry error text and the hint file names: outside words.
+    let text = (!parts.is_empty())
+        .then(|| parts.iter().fold(Element::new(Tag::MemoryUpdate), |el, part| el.data(part)).to_string());
     Some(Due { text, revision, notice })
 }
 
@@ -272,8 +372,13 @@ fn rev_number(revision: &str) -> i64 {
 }
 
 /// The agent summarized its context, so the notices it got since its opening may be gone: it is left knowing what
-/// its opening holds, and hears anything newer again.
+/// its opening holds, and hears anything newer again, the switches too.
 pub fn compacted(store: &Store, bot: &str, session: &str) -> anyhow::Result<()> {
+    // The ledger holds each switch's latest state, so it replaces the switch notes still waiting, in its order.
+    edit_notes(store, bot, session, |waiting, switched| {
+        waiting.retain(|n| !is_switch(n));
+        waiting.extend(switched.iter().cloned());
+    });
     match store.kv_get(&opening_key(bot, session)) {
         Some(opening) => mark_announced(store, bot, session, &opening),
         None => Ok(()),
@@ -368,7 +473,9 @@ mod tests {
         assert_eq!(due.notice, Some(Notice::Sent));
         assert_eq!(
             text,
-            "<memory_update>\nMemory updated: your MEMORY.md. Read the file if it matters now.\n</memory_update>"
+            Element::new(Tag::MemoryUpdate)
+                .ours("Memory updated: your MEMORY.md. Read the file if it matters now.")
+                .to_string()
         );
         assert!(!text.contains("piano"), "a hint, not the content");
         assert!(change_notice(&store, &cfg, "s1").is_none(), "told once");
@@ -455,6 +562,27 @@ mod tests {
             assert!(text.contains(SHARED_ON), "{text}");
             assert!(change_notice(&hub.store, &cfg, session).is_none(), "told once");
         }
+        // A compaction may drop it, and the instructions still say otherwise.
+        compacted(&hub.store, &cfg.id, "s1").unwrap();
+        let text = deliver(&hub.store, &cfg, "s1").and_then(|d| d.text).expect("told again");
+        assert!(text.contains(SHARED_ON), "{text}");
+        assert!(change_notice(&hub.store, &cfg, "s2").is_none(), "only the compacted session");
+    }
+
+    #[test]
+    fn a_compaction_tells_only_the_latest_state_of_a_switch() {
+        let hub = crate::chat::calls::context::tests::hub();
+        let mut cfg = bot("5f0c7a52-0000-4000-8000-000000000008");
+        opened(&hub.store, &cfg.id, "s1", "").unwrap();
+        cfg.shared_memory = Some(true);
+        shared_switched(&hub, &cfg);
+        deliver(&hub.store, &cfg, "s1").expect("on told");
+        // Turned off, and the agent compacts before that is told.
+        cfg.shared_memory = Some(false);
+        shared_switched(&hub, &cfg);
+        compacted(&hub.store, &cfg.id, "s1").unwrap();
+        let text = deliver(&hub.store, &cfg, "s1").and_then(|d| d.text).expect("news");
+        assert!(text.contains(SHARED_OFF) && !text.contains(SHARED_ON), "{text}");
     }
 
     #[test]

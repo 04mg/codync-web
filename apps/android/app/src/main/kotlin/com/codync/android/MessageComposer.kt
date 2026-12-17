@@ -29,6 +29,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,9 +47,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,14 +93,11 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
 @OptIn(ExperimentalFoundationApi::class)
 @Composable fun MessageComposer(bot: Bot, state: AppState, store: AppStore, onCall: (() -> Unit)?,
     onInterrupt: (() -> Unit)? = null, replyTo: ReplyQuote? = null, cancelReply: () -> Unit = {}, about: String? = null,
-    draftKey: String = bot.id, queued: List<Entry> = emptyList()) {
+    draftKey: String = bot.id, queued: List<Entry> = emptyList(), restoreReply: (ReplyQuote) -> Unit = {}) {
     val draft = state.drafts[draftKey]
     val text = rememberTextFieldState(initialText = draft?.text.orEmpty())
-    val hostVersion = state.hello?.text("version")
     // The commands a `/<name>` word in the box stands for, drawn as capsules in the text, which stays the draft as typed.
     val capsuleCommands = SlashCommands.all(bot, state)
-    val later = SlashCommands.readsMidText(hostVersion)
-    val capsulesNow by rememberUpdatedState(capsuleCommands to later)
     /** The draft: what the box holds. */
     fun current(): String = text.text.toString()
     /** Puts [value] in the box. */
@@ -107,20 +107,9 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
     val importing = "attachments" in state.busy
     // What this box sent to the store, so a draft set elsewhere (a routine request) can be told from our own echo.
     val echoes = remember(draftKey) { ArrayDeque<String>() }
-    LaunchedEffect(text, draftKey) {
-        var before = text.text.toString()
-        snapshotFlow { text.text.toString() }.collect { value ->
-            val old = before.also { before = value }
-            // Backspace at a capsule's end takes the whole command, as the desktop's capsule goes.
-            val (commands, later) = capsulesNow
-            SlashCommands.wholeCommandDeleted(old, value, commands, later)?.let { (rest, caret) ->
-                text.edit { replace(0, length, rest); placeCursorBeforeCharAt(caret) }
-                Analytics.capture(AnalyticsEvent.SkillChipRemoved(leading = caret == 0))
-                return@collect
-            }
-            echoes.addLast(value); while (echoes.size > 32) echoes.removeFirst()
-            store.editDraft(draftKey, value)
-        }
+    CommandEdits(text, draftKey, capsuleCommands) { value ->
+        echoes.addLast(value); while (echoes.size > 32) echoes.removeFirst()
+        store.editDraft(draftKey, value)
     }
     // Choosing a message to reply to goes straight to typing.
     val focus = remember { FocusRequester() }
@@ -128,6 +117,12 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
     LaunchedEffect(draft?.text) {
         val external = draft?.text.orEmpty()
         if (external != current() && external !in echoes) show(external)
+    }
+    // A queued message brought back here: its words show (even ones this box typed once), its quote returns, the box flashes.
+    val flash = recallFlash(state.lastRecall, draftKey) { recall ->
+        show(state.drafts[draftKey]?.text.orEmpty())
+        recall.reply?.takeIf { about == null }?.let(restoreReply)
+        focus.requestFocus()
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -160,49 +155,57 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
     val slash = text.slashTrigger()
     // A plan thread opens from a bot's own chat, on a host that has them.
     val planThreads = state.planThreads && bot.kind != "group"
-    val commands = slash?.let { SlashCommands.list(bot, it.query, state.plugins?.skills.orEmpty(), members, hostVersion, it.place, planThreads) }.orEmpty()
-    // Starting a command: list the computer's skills again, once each time a `/` opens the list.
-    val startingCommand = slash?.query?.isEmpty() == true
-    LaunchedEffect(startingCommand) { if (startingCommand && online) store.refreshPlugins() }
+    val commands = slash?.let { SlashCommands.list(bot, it.query, state.plugins?.skills.orEmpty(), members, it.place, planThreads) }.orEmpty()
+    RefreshSkillsOnSlash(slash, state, store)
     // The one way a group's box differs: @ asks one of its bots.
     val mentions = if (bot.kind != "group") emptyList() else mentionQuery(typed, members)?.let { query ->
         members.filter { query.isEmpty() || it.name.contains(query, true) }
     }.orEmpty()
     fun clear() = show("")
-    // The + menu's Plan: `/plan ` before what is in the box, to write the topic after (not in an artifact's box).
+    // Why a Plan item just chosen opens no plan thread here (the bot's `planUnavailable`), shown as a notice.
+    var planHeldBack by remember { mutableStateOf<String?>(null) }
+    /** Where the bot's chat opens no plan thread: says why instead, counts it, and returns true (iOS `holdsBackPlan`). */
+    fun holdsBackPlan(at: PlanUnavailableAt): Boolean {
+        val unavailable = bot.planUnavailable ?: return false
+        Analytics.capture(AnalyticsEvent.PlanUnavailable(unavailable.reason, at))
+        planHeldBack = unavailable.text
+        return true
+    }
+    // The + menu's Plan: `/plan ` before what is in the box, to write the topic after (not in an artifact's box); where the
+    // chat opens none, why.
     val fillPlan: (() -> Unit)? = if (planThreads && about == null) {
-        { current().let { show(if (it.startsWith("/plan ")) it else "/plan $it") }; focus.requestFocus() }
+        { if (!holdsBackPlan(PlanUnavailableAt.Menu)) { current().let { show(if (it.startsWith("/plan ")) it else "/plan $it") }; focus.requestFocus() } }
     } else null
     fun mention(member: Bot) = show(typed.substring(0, typed.lastIndexOf('@')) + "@${member.name} ")
-    /** `/<name> ` in place of the `/partial` at the caret (the whole draft, when the caret moved off it). */
-    fun fill(name: String) = text.slashTrigger()?.let { text.fill(it, name) } ?: show("/$name ")
     fun run(command: SlashCommand) {
-        if (command.newSession) { store.newSession(bot, NewSessionVia.Command); clear() } else fill(command.name)
+        when {
+            command.newSession -> { store.newSession(bot, NewSessionVia.Command); clear() }
+            command == SlashCommands.HELD_BACK_PLAN && holdsBackPlan(PlanUnavailableAt.Command) -> Unit
+            else -> text.fillCommand(command.name)
+        }
     }
     fun sendNow() {
         // A start still waiting (the key check) never opens the microphone after the send.
         dictation.stop()
         // The box now, not as composed: a send after dictation has the transcript too.
         val message = current()
-        val command = if (files.isEmpty()) SlashCommands.builtIn(bot, message, hostVersion, planThreads) else null
+        val command = if (files.isEmpty()) SlashCommands.builtIn(bot, message, planThreads) else null
         if (command != null) run(command) else store.sendDraft(draftKey, bot.id, message, replyTo) { clear(); cancelReply() }
     }
     // The composition current when the transcript arrives: a reply cancelled while it transcribes stays cancelled.
     val latestSend by rememberUpdatedState(::sendNow)
     // Sent once the words still on their way are in the box, with what was typed.
     fun send() = if (dictation.busy) dictation.finish { latestSend() } else sendNow()
+    NoticeDialog("Plan", planHeldBack != null, { planHeldBack = null }, planHeldBack)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-    QueuedMessages(queued, state, store, Modifier.padding(horizontal = 16.dp))
-    AnimatedVisibility(commands.isNotEmpty(), enter = fadeIn(Motion.fade()) + expandVertically(Motion.layoutSize),
-        exit = fadeOut(Motion.fade()) + shrinkVertically(Motion.layoutSize)) {
-        CommandList(commands, { backendName(state, it) }, { agentRegistry(state, it) }, ::run, Modifier.padding(horizontal = 16.dp))
-    }
+    QueuedMessages(queued, state, store, Modifier.padding(horizontal = 16.dp), edit = { store.recallQueued(it, draftKey) })
+    CommandListSlot(commands, state, ::run)
     AnimatedVisibility(mentions.isNotEmpty(), enter = fadeIn(Motion.fade()) + expandVertically(Motion.layoutSize),
         exit = fadeOut(Motion.fade()) + shrinkVertically(Motion.layoutSize)) {
         MentionList(mentions, state.bots, ::mention, Modifier.padding(horizontal = 16.dp))
     }
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp).glass(RoundedRectangle(24.dp))
-        .animateContentSize(Motion.layoutSize)) {
+        .recallOutline(flash, 24.dp).animateContentSize(Motion.layoutSize)) {
         // Each quote keeps its own bar through the transition, so a cancelled one fades out with its text.
         AnimatedContent(replyTo?.text?.takeIf { about == null }, transitionSpec = { fadeIn(Motion.fade()) togetherWith fadeOut(Motion.fade()) },
             label = "Reply") { quote ->
@@ -212,8 +215,9 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
             }
         }
         DraftFiles(files, store, draftKey)
-        ComposerInput(text, placeholder, trailing, canSend, enabled = !queuing, capsules = { SlashCommands.capsuleWords(it, capsuleCommands, later) }, field = Modifier.focusRequester(focus).contentReceiver(receiver),
-            leading = { AddFilesButton(store, draftKey, enabled = !queuing, plan = fillPlan) }, accessory = {
+        ComposerInput(text, placeholder, trailing, canSend, enabled = !queuing,
+            marks = { SlashCommands.marks(it, capsuleCommands, later = true) }, agentRegistry = { agentRegistry(state, it) }, field = Modifier.focusRequester(focus).contentReceiver(receiver),
+            leading = { AddFilesButton(store, draftKey, enabled = !queuing, plan = fillPlan, planHeldBack = bot.planUnavailable != null) }, accessory = {
             // A bot's own chat: a group's bots each run on their own.
             if (bot.kind != "group") Box(Modifier.weight(1f, fill = false)) { ModelChip(bot, state, store) }
             DictationButton(dictation, state, store, 34.dp, { current() }) { change -> show(change(current())) }
@@ -236,24 +240,33 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
  * What is typed and added is saved under [draftKey], as a chat's draft is. The messages waiting behind the thread's turn
  * show on top as a chat's do ([queued], with [steer] and [remove]). [accessory]: what the thread runs on, in the box's row;
  * while the thread is [working], an empty box's button is Stop ([stop]). Send waits while the box isn't [ready]; [send]
- * empties the box when it calls its second argument.
+ * empties the box when it calls its second argument. [bot]: the thread's bot, whose skills and agent commands a `/` lists and
+ * the box draws as capsules, as the chat's box does (not `/side`, `/new` or `/plan`, the bot's own chat's); a new thread's box has none.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable internal fun ThreadComposer(state: AppState, store: AppStore, draftKey: String, takesFiles: Boolean, queued: List<Entry> = emptyList(),
-    steer: (Entry) -> Unit = {}, remove: (Entry) -> Unit = {}, working: Boolean = false, stop: () -> Unit = {}, accessory: @Composable RowScope.() -> Unit,
-    placeholder: String = tr("Message this thread"), ready: Boolean = true, send: (String, clear: () -> Unit) -> Unit) {
+    steer: (Entry) -> Unit = {}, remove: (Entry) -> Unit = {}, edit: ((Entry) -> Unit)? = null, working: Boolean = false, stop: () -> Unit = {}, accessory: @Composable RowScope.() -> Unit,
+    placeholder: String = tr("Message this thread"), ready: Boolean = true, bot: Bot? = null, send: (String, clear: () -> Unit) -> Unit) {
     val text = rememberTextFieldState(initialText = state.drafts[draftKey]?.text.orEmpty())
-    LaunchedEffect(text, draftKey) { snapshotFlow { text.text.toString() }.collect { store.editDraft(draftKey, it) } }
+    val capsuleCommands = bot?.let { SlashCommands.all(it, state, inThread = true) }.orEmpty()
+    CommandEdits(text, draftKey, capsuleCommands) { store.editDraft(draftKey, it) }
+    val slash = if (bot != null) text.slashTrigger() else null
+    val commands = if (bot != null && slash != null) {
+        SlashCommands.list(bot, slash.query, state.plugins?.skills.orEmpty(), place = slash.place, inThread = true)
+    } else emptyList()
+    RefreshSkillsOnSlash(slash, state, store)
     val files = state.drafts[draftKey]?.files.orEmpty()
     val importing = "attachments" in state.busy
     val canSend = (text.text.isNotBlank() || files.isNotEmpty()) && !importing && ready && state.actualConnection is LinkState.Ready
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        QueuedMessages(queued, state, store, Modifier.padding(horizontal = 16.dp), steer, remove)
+        QueuedMessages(queued, state, store, Modifier.padding(horizontal = 16.dp), steer, remove, edit)
+        CommandListSlot(commands, state) { text.fillCommand(it.name) }
+        val flash = recallFlash(state.lastRecall, draftKey) { text.setTextAndPlaceCursorAtEnd(state.drafts[draftKey]?.text.orEmpty()) }
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp).glass(RoundedRectangle(24.dp))
-            .animateContentSize(Motion.layoutSize)) {
+            .recallOutline(flash, 24.dp).animateContentSize(Motion.layoutSize)) {
             DraftFiles(files, store, draftKey)
             val trailing = if (working && text.text.isEmpty() && files.isEmpty()) Trailing.Stop else Trailing.Send
-            ComposerInput(text, placeholder, trailing, canSend,
+            ComposerInput(text, placeholder, trailing, canSend, marks = { SlashCommands.marks(it, capsuleCommands, later = true) }, agentRegistry = { agentRegistry(state, it) },
                 field = Modifier.semantics { contentDescription = placeholder }.contentReceiver(fileReceiver(store, draftKey, importing || !takesFiles)),
                 leading = { if (takesFiles) AddFilesButton(store, draftKey, enabled = true) }, accessory = accessory) {
                 if (trailing == Trailing.Stop) stop()
@@ -277,7 +290,7 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
 
 /** A box's +, a light circle as the mic's capsule: photos, files, or the files the clipboard holds, added to draft [draftKey];
  *  then, in a bot's chat on a host with plan threads, Plan ([plan], which fills in `/plan `). */
-@Composable private fun AddFilesButton(store: AppStore, draftKey: String, enabled: Boolean, plan: (() -> Unit)? = null) {
+@Composable private fun AddFilesButton(store: AppStore, draftKey: String, enabled: Boolean, plan: (() -> Unit)? = null, planHeldBack: Boolean = false) {
     val clipboard = LocalClipboard.current
     val clips = LocalContext.current.getSystemService(ClipboardManager::class.java)
     val scope = rememberCoroutineScope()
@@ -296,7 +309,8 @@ private enum class Trailing { Interrupt, Stop, Call, Send }
             val uris = if (data == null) emptyList() else (0 until data.itemCount).mapNotNull { data.getItemAt(it).uri?.takeIf { uri -> uri.scheme == "content" } }
             store.importDraftFiles(draftKey, uris, PasteFrom.Menu)
         } })
-        plan?.let { add(MenuItem("Plan", icon = "list.bullet.clipboard", action = it)) }
+        // Where the chat opens no plan thread it says so under its title, and why when chosen.
+        plan?.let { add(MenuItem("Plan", icon = "list.bullet.clipboard", detail = PlanUnavailable.ITEM_DETAIL.takeIf { planHeldBack }, action = it)) }
     } }, Modifier.size(34.dp).clip(Capsule()).background(Palette.bubbleAgent), enabled = enabled, label = "Add files") {
         Symbol("plus", size = 20.dp, tint = Palette.text)
     }
@@ -320,13 +334,53 @@ private fun TextFieldState.fill(trigger: SlashTrigger, name: String) {
     edit { replace(0, length, filled); placeCursorBeforeCharAt(caret) }
 }
 
+/** `/<name> ` in place of the `/partial` at the caret (the whole box, when the caret moved off it). */
+private fun TextFieldState.fillCommand(name: String) = slashTrigger()?.let { fill(it, name) } ?: setTextAndPlaceCursorAtEnd("/$name ")
+
+/**
+ * A box's edits as its `/<name>` capsules take them ([commands]: what a capsule may stand for, as `capsuleWords` reads
+ * them): Backspace at a capsule's end takes the whole command, as the desktop's capsule goes; every other edit goes to [edit]
+ * (the draft under [draftKey]).
+ */
+@Composable private fun CommandEdits(text: TextFieldState, draftKey: String, commands: List<SlashCommand>, edit: (String) -> Unit) {
+    val commandsNow by rememberUpdatedState(commands)
+    val editNow by rememberUpdatedState(edit)
+    LaunchedEffect(text, draftKey) {
+        var before = text.text.toString()
+        // The text and its caret from the same snapshot: the caret tells which run a change took out.
+        snapshotFlow { text.text.toString() to text.selection }.collect { (value, selection) ->
+            val old = before.also { before = value }
+            val editCaret = selection.start.takeIf { selection.collapsed }
+            SlashCommands.wholeCommandDeleted(old, value, editCaret, commandsNow, later = true)?.let { (rest, caret) ->
+                text.edit { replace(0, length, rest); placeCursorBeforeCharAt(caret) }
+                Analytics.capture(AnalyticsEvent.SkillChipRemoved(leading = caret == 0, several = old.length - value.length > 1))
+                return@collect
+            }
+            editNow(value)
+        }
+    }
+}
+
+/** Lists the computer's skills again, once each time a `/` opens a box's command list ([slash]: the `/partial` at its caret). */
+@Composable private fun RefreshSkillsOnSlash(slash: SlashTrigger?, state: AppState, store: AppStore) {
+    val starting = slash?.query?.isEmpty() == true
+    LaunchedEffect(starting) { if (starting && state.actualConnection is LinkState.Ready) store.refreshPlugins() }
+}
+
+/** A box's `/` list above it, [commands] matching what is typed; [pick] takes the one tapped. */
+@Composable private fun ColumnScope.CommandListSlot(commands: List<SlashCommand>, state: AppState, pick: (SlashCommand) -> Unit) =
+    AnimatedVisibility(commands.isNotEmpty(), enter = fadeIn(Motion.fade()) + expandVertically(Motion.layoutSize),
+        exit = fadeOut(Motion.fade()) + shrinkVertically(Motion.layoutSize)) {
+        CommandList(commands, { backendName(state, it) }, { agentRegistry(state, it) }, pick, Modifier.padding(horizontal = 16.dp))
+    }
+
 /**
  * A composer's two layers, as on the desktop: its text on top, and under it [leading] (the +), [accessory] (what the bot
  * runs on, the microphone) and the one [trailing] button, which runs [act]. [field]: what the text takes besides typing
- * (focus, pasted files). [capsules]: the ranges of a text to draw as command capsules ([CommandCapsules]).
+ * (focus, pasted files). [marks]: the command words of a text to draw as capsules ([CommandCapsules]), their logos by [agentRegistry].
  */
 @Composable private fun ComposerInput(text: TextFieldState, placeholder: String, trailing: Trailing, canSend: Boolean, enabled: Boolean = true,
-    capsules: (String) -> List<IntRange> = { emptyList() }, field: Modifier = Modifier, leading: @Composable () -> Unit = {}, accessory: @Composable RowScope.() -> Unit = {}, act: () -> Unit) {
+    marks: (String) -> List<CommandMark> = { emptyList() }, agentRegistry: (String) -> String = { it }, field: Modifier = Modifier, leading: @Composable () -> Unit = {}, accessory: @Composable RowScope.() -> Unit = {}, act: () -> Unit) {
     Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         // A hardware keyboard's Enter is a new line; Ctrl/Meta+Enter (⌘↩ on iOS) sends, and never stops or calls.
         val sendKey = Modifier.onPreviewKeyEvent { e ->
@@ -338,9 +392,11 @@ private fun TextFieldState.fill(trigger: SlashTrigger, name: String) {
         BasicTextField(state = text, enabled = enabled, modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 8.dp).then(field).then(sendKey),
             textStyle = Type.body.copy(color = Palette.text), cursorBrush = SolidColor(Palette.accent),
             lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 8), onTextLayout = { capsuleLayer.layout = it }, scrollState = capsuleLayer.scroll,
-            decorator = { input -> Box(capsuleLayer.drawn(capsules, Palette.field)) {
+            outputTransformation = capsuleLayer.look(marks),
+            decorator = { input -> Box(capsuleLayer.drawn(marks, Palette.field)) {
                 if (text.text.isEmpty()) Text(placeholder, style = Type.body, color = Palette.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 input()
+                with(capsuleLayer) { Icons(marks, agentRegistry) }
             } })
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             leading()

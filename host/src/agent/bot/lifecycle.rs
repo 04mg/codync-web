@@ -1,5 +1,5 @@
-//! Idle agents give their resources back. A session unused for the agent's [`IdleStop`] is closed (a routine run's
-//! as soon as the run ends); once every session is idle, or a routine run ends with none other open
+//! Idle agents give their resources back. A session unused for the agent's [`IdleStop`] is closed (a thread's
+//! as soon as its turn ends); once every session is idle, or a thread's turn ends with none other open
 //! or with its session left open (an agent that can't close one), the agent stops with everything it started.
 //! The next message starts the agent again and reopens the session, so the conversation carries on.
 //! Agents that can't reopen a session keep everything: stopping them would lose the conversation.
@@ -137,10 +137,11 @@ impl Actor {
         }
         let after = self.idle_stop().after;
         let release = plan(&conn.loaded, conn.started, conn.sessions.close, conn.spent, after, Instant::now());
-        if release == Release::Nothing
-            || (release == Release::Agent(Retired::Idle) && self.idle_compaction_ahead())
-            || background_work(&conn.acp).await
-        {
+        if release == Release::Nothing || (release == Release::Agent(Retired::Idle) && self.idle_compaction_ahead()) {
+            return;
+        }
+        if background_work(&conn.acp).await {
+            self.report_idle_held();
             return;
         }
         if release == Release::Agent(Retired::Idle) && self.task_works() && !self.held() {
@@ -154,6 +155,13 @@ impl Actor {
                 }
             }
             Release::Nothing => {}
+        }
+    }
+
+    fn report_idle_held(&mut self) {
+        let Some(conn) = self.conn.as_mut() else { return };
+        if !std::mem::replace(&mut conn.idle_held, true) {
+            crate::analytics::agent_idle_held(&self.hub, &self.cfg.backend);
         }
     }
 
@@ -217,23 +225,25 @@ impl Actor {
             && self.queue.is_empty()
             && self.perms.is_empty()
             && self.asked.is_empty()
-            && self.active_request.is_none()
             && self.active_group.is_none()
-            && self.active_routine.is_none()
             && self.active_workflow.is_none()
-            && self.routine_completion.is_none()
             && self.cancel_deadline.is_none()
             && !self.runs_in_background()
     }
 
-    /// A routine run's session is spent once the run is. When it was the only session open and nothing waits, the
-    /// agent ran just for the run and stops with it, with everything it started; otherwise the session alone closes,
-    /// so a bot on a short schedule doesn't hold a set of MCP servers per run until its idle stop. One the agent couldn't
-    /// close (Cursor can't) goes with the agent instead, once nothing runs or waits ([`Self::stop_spent`]): the main
-    /// chat reopens its own session on its next turn.
+    /// A thread's session is spent once its turn is. When it was the only session open and nothing waits, the agent
+    /// ran just for that turn and stops with it, with everything it started; otherwise the session alone closes, so a
+    /// thread doesn't hold a set of MCP servers per session until its idle stop. One the agent couldn't close (Cursor
+    /// can't) goes with the agent instead, once nothing runs or waits ([`Self::stop_spent`]).
     pub(super) async fn release_spent(&mut self, sid: &str) {
         let Some(conn) = &self.conn else { return };
         if conn.sessions.reopen().is_none() {
+            return;
+        }
+        // Settings the sandbox only puts back after a turn are taken as they are when the process starts: one that
+        // lived on between turns could leave a change there the next baseline would keep.
+        if conn.locks.as_ref().is_some_and(|l| !l.is_empty()) {
+            self.retire(Retired::SandboxTurnEnded).await;
             return;
         }
         let alone = conn.loaded.keys().all(|s| s == sid) && self.queue.is_empty();
@@ -276,6 +286,16 @@ impl Actor {
         let Some(conn) = self.conn.take() else { return };
         conn.acp.kill().await;
         self.background_lost();
+        if let Some(locks) = conn.locks {
+            crate::sandbox::restore(&self.hub, &self.cfg.id, locks, crate::sandbox::Ran::Thread).await;
+        }
+    }
+
+    /// Puts back the locked paths the agent's sandbox couldn't block (Linux) after a turn.
+    pub(super) async fn restore_locked(&self) {
+        if let Some(locks) = self.conn.as_ref().and_then(|c| c.locks.clone()) {
+            crate::sandbox::restore(&self.hub, &self.cfg.id, locks, crate::sandbox::Ran::Thread).await;
+        }
     }
 
     /// Closes a session the agent can reopen when it's next needed, like one a turn failed in (see
@@ -302,7 +322,6 @@ impl Actor {
                 conn.mode_set.remove(sid);
                 conn.usage.remove(sid);
                 conn.renamed.remove(sid);
-                self.applied_system.remove(sid);
             }
             Err(error) => {
                 tracing::warn!(bot = %self.cfg.id, session = sid, error = format!("{error:#}"), "couldn't close a session");

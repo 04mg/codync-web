@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useState } from 'react'
 import type { Screen } from '@shared/analytics'
 import { APPEARANCES, type Appearance } from '@shared/appearance'
+import { DEVICE_LEVELS, type DeviceLevel } from '@shared/alerts'
 import { islandLabel } from '@shared/island'
 import { VOICE_SHORTCUTS, VOICE_TAPS, type VoiceShortcut } from '@shared/voice-shortcut'
 import { Button, CardForm, CardSection, ChoicePicker, IconButton, ProgressBar, Switch, ValueRow } from '../../components/Controls'
@@ -143,14 +144,16 @@ function GeneralSettings() {
   const systemLanguage = typeof navigator === 'undefined' ? 'en' : navigator.language
   const [usageIconStyle, setUsageIconStyle] = usePref(prefs.usageIconStyle)
   const [agentLogos, setAgentLogos] = usePref(prefs.agentLogos)
+  const [agentPortrait, setAgentPortrait] = usePref(prefs.agentPortrait)
   const [thinkingDetails, setThinkingDetails] = usePref(prefs.thinkingDetails)
+  const [routineRuns, setRoutineRuns] = usePref(prefs.routineRuns)
   const [voiceTap, setVoiceTap] = usePref(prefs.voiceShortcutTap)
   const [showInDock, setShowInDock] = useState(true)
   useEffect(() => void window.codync.app.showInDock().then(setShowInDock), [])
   const [launchAtLogin, setLaunchAtLogin] = useState(false)
   useEffect(() => void window.codync.app.launchAtLogin().then(setLaunchAtLogin), [])
-  const [notifications, setNotifications] = useState(false)
-  useEffect(() => void window.codync.notifications.enabled().then(setNotifications), [])
+  const [level, setLevel] = useState<DeviceLevel>('off')
+  useEffect(() => void window.codync.notifications.level().then(setLevel), [])
   const [island, setIsland] = useState(false)
   useEffect(() => void window.codync.island.enabled().then(setIsland), [])
   const [voiceShortcut, setVoiceShortcut] = useState<VoiceShortcut>('off')
@@ -208,6 +211,13 @@ function GeneralSettings() {
           <ChoicePicker selection={usageIconStyle} options={[{ id: 'character', label: 'Character' }, { id: 'original', label: 'Original' }]} onChange={setUsageIconStyle} />
         </ValueRow>
         <SwitchRow title="Show agent logos" detail="Marks each bot with its agent's logo when your bots use more than one agent." on={agentLogos} onChange={setAgentLogos} />
+        <ValueRow label="Agent portrait" detail="Show each bot's agent picture, or keep your icon large with the agent's logo in the corner.">
+          <ChoicePicker
+            selection={agentPortrait}
+            options={[{ id: 'original', label: 'Original picture' }, { id: 'icon', label: 'Icon with badge' }]}
+            onChange={setAgentPortrait}
+          />
+        </ValueRow>
       </CardSection>
       <CardSection
         title="Language"
@@ -224,23 +234,33 @@ function GeneralSettings() {
           />
         </ValueRow>
       </CardSection>
-      <CardSection title="Chat" footer="Lets you unfold a working bot's thinking and steps from its status in the chat. Only changes this device.">
+      <CardSection title="Chat" footer="Show thinking details lets you unfold a working bot's thinking and steps from its status in the chat. Turning off Show routine runs hides the line each routine run leaves in the chat; its reply and a failure that needs you still show. Only changes this device.">
         <Switch on={thinkingDetails} onChange={setThinkingDetails}>
           Show thinking details
+        </Switch>
+        <Switch
+          on={routineRuns}
+          onChange={(on) => {
+            setRoutineRuns(on)
+            analytics.track({ event: 'routine_runs_shown', on })
+          }}
+        >
+          Show routine runs
         </Switch>
       </CardSection>
       {isWeb ? <BrowserSettings /> : <CardSection title="System">
         {window.codync.platform === 'darwin' ? <Switch on={showInDock} onChange={(on) => void window.codync.app.setShowInDock(on).then(setShowInDock)}>Show in Dock</Switch> : null}
         {window.codync.notifications.supported ? (
-          <SwitchRow
-            title="Notifications"
-            detail="Alerts you when a bot is done, needs you or hits an error, unless its chat is open. A phone with Codync gets the same alerts, so this starts off."
-            on={notifications}
-            onChange={(on) => {
-              analytics.track({ event: 'desktop_notifications_set', on })
-              void window.codync.notifications.setEnabled(on).then(setNotifications)
-            }}
-          />
+          <ValueRow label="Notifications" detail="A phone with Codync gets the same alerts, so this starts off. Nothing pops up while the chat is open.">
+            <ChoicePicker
+              selection={level}
+              options={DEVICE_LEVELS}
+              onChange={(next) => {
+                analytics.track({ event: 'notification_level_set', level: next })
+                void window.codync.notifications.setLevel(next).then(setLevel)
+              }}
+            />
+          </ValueRow>
         ) : null}
         {window.codync.island.supported ? (
           <Switch on={island} onChange={(on) => void window.codync.island.setEnabled(on).then(setIsland)}>

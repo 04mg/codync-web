@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Methods that stand for one event with one fixed property.
-const FIXED: [(&str, Event, &str, &str); 15] = [
+const FIXED: [(&str, Event, &str, &str); 16] = [
     ("editHandoff", Event::HandoffAnswered, "action", "edit"),
     ("keepConversation", Event::HandoffAnswered, "action", "keep"),
     ("credentialSaveLogin", Event::CredentialSaved, "kind", "login"),
@@ -23,6 +23,7 @@ const FIXED: [(&str, Event, &str, &str); 15] = [
     ("resetCredentials", Event::CredentialsReset, "outcome", "done"),
     // Never the computer's name, the invite or the recovery code.
     ("networkInvite", Event::NetworkChanged, "action", "invite"),
+    ("networkInviteCloud", Event::NetworkChanged, "action", "invite_cloud"),
     ("networkPromote", Event::NetworkChanged, "action", "promote"),
     ("networkRemove", Event::NetworkChanged, "action", "remove"),
     ("networkRecover", Event::NetworkChanged, "action", "recover"),
@@ -105,6 +106,9 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             } else {
                 p.insert("agent".into(), b["backend"].clone());
                 p.insert("model".into(), b["model"].clone());
+                if codync_agent::turbo::is_mode(b["backend"].as_str().unwrap_or_default(), b["mode"].as_str()) {
+                    p.insert("turbo".into(), true.into());
+                }
             }
             Event::BotCreated
         }
@@ -152,6 +156,23 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
             p.insert("default".into(), b["model"]["id"].as_str().is_none_or(str::is_empty).into());
             p.insert("options".into(), b["model"]["options"].as_object().map_or(0, Map::len).into());
             Event::ThreadModelSwitched
+        }
+        // What changed (the mode as the agent's own word for it, never content), or `follow`: its bot's again.
+        "setThreadOptions" => {
+            p.insert("follow".into(), (b["follow"] == true).into());
+            if let Some(mode) = b["mode"].as_str() {
+                p.insert("mode".into(), mode.into());
+            }
+            if let Some(fast) = b["fastMode"].as_bool() {
+                p.insert("fastMode".into(), fast.into());
+            }
+            if !b["compaction"].is_null() {
+                p.insert(
+                    "compaction".into(),
+                    Threshold::deserialize(&b["compaction"]).unwrap_or_default().kind().into(),
+                );
+            }
+            Event::ThreadOptionsSet
         }
         // Never the name: only how long it is.
         "renameWork" => {
@@ -234,6 +255,11 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
         "removeConnector" => Event::ConnectorRemoved,
         "updateConnector" => Event::ConnectorUpdated,
         "connectorSignIn" => Event::ConnectorSigninStarted,
+        // Asked before every message a remote connector's bridge sends: an event only when the sign-in ended (`failed`).
+        "connectorTarget" => Event::ConnectorSignInEnded,
+        "connectorDetails" => Event::ConnectorDetailsOpened,
+        // Sent only on a change, and recorded only when it is one (`answered`).
+        "connectorHealth" => Event::ConnectorHealthChanged,
         "installSkill" => {
             p.insert("custom".into(), (!b["source"].is_string()).into());
             Event::SkillInstalled
@@ -328,6 +354,12 @@ fn call_event(method: &str, b: &Value, p: &mut Map<String, Value>) -> Option<Eve
 pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Option<(Event, Map<String, Value>)> {
     let (event, mut p) = observe(caller, method, b)?;
     match event {
+        // Which chat of the bot's published it: its own, a group's or a thread's.
+        Event::ArtifactPublished => {
+            let chat = hub.store.bot(b["botId"].as_str().unwrap_or_default()).ok().flatten();
+            let source = chat.map_or("chat", |row| row.config.chat_kind());
+            p.insert("source".into(), source.into());
+        }
         Event::MessageSent => {
             let bot = b["botId"].as_str().unwrap_or_default();
             let nonce = b["clientNonce"].as_str().unwrap_or_default();
@@ -353,6 +385,20 @@ pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Opti
                         fields.sort();
                     }
                 }
+                // Whether the pick turned Antigravity's Turbo on or off (its threads' mode too).
+                if let Ok(after) = crate::hub::patched(&row.config, b) {
+                    let turbo = |cfg: &BotConfig, mode: Option<&str>| codync_agent::turbo::is_mode(&cfg.backend, mode);
+                    let (was, is) =
+                        (turbo(&row.config, row.config.mode.as_deref()), turbo(&after, after.mode.as_deref()));
+                    if fields.iter().any(|f| f == "mode") && was != is {
+                        p.insert("turbo".into(), is.into());
+                    }
+                    let was = turbo(&row.config, row.config.thread_mode.as_deref());
+                    let is = turbo(&after, after.thread_mode.as_deref());
+                    if fields.iter().any(|f| f == "threadMode") && was != is {
+                        p.insert("threadTurbo".into(), is.into());
+                    }
+                }
                 // Which kind of threshold the user picked, never its size.
                 if fields.iter().any(|f| f == "compaction") {
                     let picked = Threshold::deserialize(&b["compaction"]).unwrap_or_default();
@@ -371,8 +417,32 @@ pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Opti
                     let picked = b["maxThreads"].as_u64().map_or_else(|| "unlimited".into(), Value::from);
                     p.insert("maxThreads".into(), picked);
                 }
-                // A usage brake turned on or off, or its percent moved (Usage limits).
+                // Memory settings: what each was set to (`dreamAgent`: `follow` or the fixed agent's id; `dreamModels`: the
+                // agents a model is picked for, never the models).
                 let c = &row.config;
+                for (key, was) in [("rememberPerson", c.remember_person), ("codyncMemory", c.codync_memory)] {
+                    if let Some(on) = b[key].as_bool().filter(|on| *on != was) {
+                        p.insert(key.into(), on.into());
+                    }
+                }
+                for key in ["dreamIdleMinutes", "dreamBatch"] {
+                    if fields.iter().any(|f| f == key) {
+                        p.insert(key.into(), b[key].as_u64().map_or_else(|| "default".into(), Value::from));
+                    }
+                }
+                if fields.iter().any(|f| f == "dreamAgent") {
+                    let agent = b["dreamAgent"]["backend"].as_str().map_or("follow", codync_agent::backends::agent_id);
+                    p.insert("dreamAgent".into(), agent.into());
+                }
+                if fields.iter().any(|f| f == "dreamModelRule") {
+                    p.insert("dreamModelRule".into(), b["dreamModelRule"].as_str().unwrap_or("cheapest").into());
+                }
+                if fields.iter().any(|f| f == "dreamModels") {
+                    let agents: Vec<String> =
+                        b["dreamModels"].as_object().into_iter().flatten().map(|(a, _)| a.clone()).collect();
+                    p.insert("dreamModels".into(), agents.into());
+                }
+                // A usage brake turned on or off, or its percent moved (Usage limits).
                 for (key, was) in [("slowNearLimit", c.slow_near_limit), ("pauseNearLimit", c.pause_near_limit)] {
                     if let Some(on) = b[key].as_bool().filter(|on| *on != was) {
                         p.insert(key.into(), on.into());
@@ -397,6 +467,12 @@ pub fn observe_call(hub: &Hub, caller: &Caller, method: &str, b: &Value) -> Opti
                     if let Some(at) = sent["at"].as_u64().filter(|at| *at != u64::from(was.at)) {
                         p.insert(format!("{key}At"), at.into());
                     }
+                }
+                // A save that cleared the bot's own command on the built-in agent it keeps (#786: an app before 2.58.3).
+                let kept_agent = b["backend"].as_str().is_none_or(|agent| agent == c.backend);
+                let cleared = b.get("command").is_some_and(Value::is_null);
+                if c.command.is_some() && c.backend != "custom" && kept_agent && cleared {
+                    p.insert("ownCommandCleared".into(), true.into());
                 }
                 p.insert("fields".into(), fields.into());
             }
@@ -435,7 +511,7 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
                 p.insert(key.into(), answer[key].as_u64().unwrap_or(0).into());
             }
         }
-        // A room or a bot request gets no card (`card` says why); a quiet update refreshes the card it has.
+        // A bot request gets no card (`card` says why); a quiet update refreshes the card it has.
         Event::ArtifactPublished => {
             let quiet = answer["quiet"] == true;
             p.insert("card".into(), (answer["card"].is_null() && !quiet).into());
@@ -461,15 +537,36 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
             p.insert("loginChanged".into(), (answer["loginChanged"] == true).into());
             // A thread on a fallback: its step's model switched, or the thread went back to the login picked.
             p.insert("onFallback".into(), answer["onFallback"].as_str().unwrap_or("no").into());
+            // With Thread settings on, the pick leads the threads' chain now.
+            p.insert("threadSettings".into(), (answer["threadSettings"] == true).into());
         }
         Event::ThreadRenamed => {
             p.insert("outcome".into(), "renamed".into());
+        }
+        // Whether it went to the thread alone or to the bot's Thread settings.
+        Event::ThreadOptionsSet => {
+            p.insert("outcome".into(), "set".into());
+            p.insert("applied".into(), answer["applied"].clone());
         }
         Event::WorkMessaged => {
             p.insert("outcome".into(), "sent".into());
             for key in ["reopened", "queued"] {
                 p.insert(key.into(), answer[key].clone());
             }
+        }
+        Event::ConnectorSignInEnded => return None,
+        Event::ConnectorHealthChanged if answer["changed"] != true => return None,
+        Event::ConnectorHealthChanged => {
+            for key in ["state", "from", "status", "connector"] {
+                p.insert(key.into(), answer[key].clone());
+            }
+        }
+        // Fixed names and a flag only: never the URL, command, keys or tool names.
+        Event::ConnectorDetailsOpened => {
+            for key in ["source", "signIn", "needsReconnect"] {
+                p.insert(key.into(), answer[key].clone());
+            }
+            p.insert("tools".into(), answer["error"].is_null().into());
         }
         // A follow-up that began or was cancelled before the user's ✕ arrived: nothing was dropped.
         Event::FollowUpCancelled if answer["gone"] == true => return None,
@@ -491,7 +588,7 @@ pub fn answered(event: Event, mut p: Map<String, Value>, answer: &Value) -> Opti
 
 /// What a failed call reports: a `network*` call's failure keeps what it was (`via` or
 /// `action`) as `network_failed` with `stage` `action`, a registry or custom connector install as `connector_install_failed`, a connector edit, a login profile, a voice server, a team
-/// change and a message to a task's thread report their category and a credentials reset or a computer rename `other`, never the message; other
+/// change, an artifact publish and a message to a task's thread report their category and a credentials reset or a computer rename `other`, never the message; other
 /// failures report nothing.
 pub fn failed(event: Event, mut p: Map<String, Value>, error: &anyhow::Error) -> Option<(Event, Map<String, Value>)> {
     match event {
@@ -499,18 +596,11 @@ pub fn failed(event: Event, mut p: Map<String, Value>, error: &anyhow::Error) ->
             p.insert("stage".into(), "action".into());
             Some((Event::NetworkFailed, p))
         }
-        Event::CredentialsReset | Event::ComputerRenamed | Event::BotsExported => {
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), "other".into());
-            Some((event, p))
-        }
-        // `in_use`: removing a login profile bots still run on. `unsupported`: an account for an agent that keeps
-        // one sign-in.
-        Event::LoginProfileChanged => {
-            let category =
-                error.downcast_ref::<crate::agent::login_profiles::Refused>().map_or("other", |e| e.category);
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), category.into());
+        Event::CredentialsReset | Event::ComputerRenamed | Event::BotsExported => Some(refused(event, p, "other")),
+        Event::ConnectorSignInEnded => {
+            let ended = error.downcast_ref::<crate::market::oauth::SignInEnded>()?;
+            p.insert("connector".into(), ended.connector.clone().into());
+            p.insert("reason".into(), serde_json::json!(ended.reason));
             Some((event, p))
         }
         // Its own event, so `connector_installed` keeps counting only installs.
@@ -522,34 +612,35 @@ pub fn failed(event: Event, mut p: Map<String, Value>, error: &anyhow::Error) ->
         Event::ConnectorUpdated => {
             let category =
                 error.downcast_ref::<crate::market::connector_update::EditFailed>().map_or("other", |e| e.category());
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), category.into());
-            Some((event, p))
+            Some(refused(event, p, category))
         }
+        // A login profile's `in_use` (removing one bots still run on), `unsupported` (an account for an agent that
+        // keeps one sign-in).
         // `read_only`: a routine's run or another bot's request. `not_started`, `gone`: no thread to write to.
         // `unsupported`: a quote or a call.
         // `not_installed`, `signed_out`: a thread switched to an agent or login that can't run it.
         // `empty`, `too_long`: the name it was given.
-        Event::WorkMessaged | Event::ThreadModelSwitched | Event::ThreadRenamed => {
-            let category = error.downcast_ref::<crate::chat::work::ThreadRefused>().map_or("other", |e| e.category);
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), category.into());
-            Some((event, p))
-        }
-        Event::TeamManaged => {
-            let category = error.downcast_ref::<crate::chat::manage::Refused>().map_or("other", |e| e.category);
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), category.into());
-            Some((event, p))
-        }
+        // An artifact's `input` (no path or title), `unknown_artifact` (an id it doesn't have), `unreadable` (the HTML
+        // file).
+        Event::LoginProfileChanged
+        | Event::WorkMessaged
+        | Event::ThreadModelSwitched
+        | Event::ThreadOptionsSet
+        | Event::ThreadRenamed
+        | Event::ArtifactPublished
+        | Event::TeamManaged => Some(refused(event, p, crate::analytics::category(error))),
         Event::SettingChanged if p.get("setting").and_then(Value::as_str) == Some(VOICE_SERVER) => {
-            let category = error.downcast_ref::<crate::voice::ServerRefused>().map_or("other", |e| e.category);
-            p.insert("outcome".into(), "failed".into());
-            p.insert("error".into(), category.into());
-            Some((event, p))
+            Some(refused(event, p, crate::analytics::category(error)))
         }
         _ => None,
     }
+}
+
+/// A failed call's event: `outcome` `failed`, why in `error`.
+fn refused(event: Event, mut p: Map<String, Value>, category: &str) -> (Event, Map<String, Value>) {
+    p.insert("outcome".into(), "failed".into());
+    p.insert("error".into(), category.into());
+    (event, p)
 }
 
 /// The bot settings a patch changes, by name (never their values), sorted.

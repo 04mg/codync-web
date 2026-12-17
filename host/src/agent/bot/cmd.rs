@@ -21,7 +21,6 @@ pub enum Cmd {
     RefreshTools,
     /// A cloud computer's keeper started again, forgetting the grants the agent was started with.
     KeeperRestarted,
-    Routine(String),
     /// A follow-up the bot set for itself is due (`routines::follow_up`): a turn in its own chat.
     FollowUp(String),
     /// One of the bot's tasks ended (`chat::work`): its report, for a turn in the bot's chat.
@@ -43,6 +42,11 @@ pub enum Cmd {
         /// The task's hops: a task added in that turn carries them on.
         hops: u8,
     },
+    /// The thread this one waited for ended without answering (`chat::work::peer`): the message that says so.
+    PeerGone {
+        thread: String,
+        data: Value,
+    },
     /// The user wrote in the bot's chat.
     Send {
         lane: Lane,
@@ -62,7 +66,12 @@ pub enum Cmd {
     Unqueue {
         entry_id: String,
     },
-    BotRequest(crate::chat::team::BotRequest),
+    /// The user's Edit on a queued message of theirs (`recallQueued`): back to their message box, unless too late.
+    Recall {
+        entry_id: String,
+        ask: super::RecallAsk,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<super::Recalled, super::RecallRefused>>,
+    },
     /// How a request this bot sent came out: a turn of its own, with any others that arrive meanwhile.
     BotReply(crate::chat::team::BotReply),
     /// A turn the host starts in the bot's own chat, with no message of the user's (the lead opening a call): its
@@ -125,6 +134,13 @@ pub enum Cmd {
         by: Option<crate::chat::work::external::StartedBy>,
         reply: tokio::sync::oneshot::Sender<Result<Value>>,
     },
+    /// The bot's chat answers this thread's open `request_decision` card for the user, on their word: `message` is the
+    /// user's message its turn answers (`answer_thread`'s `forUser`). Never an approval or the agent's own question.
+    AnswerForUser {
+        answer: String,
+        message: String,
+        reply: tokio::sync::oneshot::Sender<Result<Value>>,
+    },
     Permission {
         entry_id: String,
         option_id: Option<String>,
@@ -144,6 +160,11 @@ pub enum Cmd {
         folder: bool,
         reply: tokio::sync::oneshot::Sender<Result<super::Rewound>>,
     },
+    /// ↑ right after a Stop (`recallStopped`): the stopped turn's message comes back to the box (`Actor::recall_stopped`).
+    RecallStopped {
+        ask: super::RecallAsk,
+        reply: tokio::sync::oneshot::Sender<std::result::Result<super::Recalled, super::RecallRefused>>,
+    },
     Reconfigure(Box<BotConfig>),
     /// The user wants the bot's own agent again (`switchBack`).
     SwitchBack,
@@ -160,7 +181,6 @@ pub enum Cmd {
 }
 
 pub(super) enum Queued {
-    Routine(String),
     FollowUp(String),
     TaskReport(crate::chat::work::Report),
     WorkflowStep(String),
@@ -174,7 +194,6 @@ pub(super) enum Queued {
         entry_id: String,
         text: String,
     },
-    BotRequest(crate::chat::team::BotRequest),
     BotReply(crate::chat::team::BotReply),
     Prompt {
         text: String,

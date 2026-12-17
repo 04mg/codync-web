@@ -18,6 +18,7 @@ import androidx.annotation.DrawableRes
     "deepagents" -> R.drawable.agent_deepagents
     "devin" -> R.drawable.agent_devin
     "dimcode" -> R.drawable.agent_dimcode
+    "doubao" -> R.drawable.agent_doubao
     "dsh" -> R.drawable.agent_dsh
     "factory-droid" -> R.drawable.agent_factory_droid
     "gemini" -> R.drawable.agent_gemini
@@ -41,4 +42,12 @@ import androidx.annotation.DrawableRes
     "stakpak" -> R.drawable.agent_stakpak
     "workbuddy" -> R.drawable.agent_workbuddy
     else -> null
+}
+
+/** Logos that carry their own colors. The rest are one-color and tinted. */
+internal fun agentIconIsColor(registry: String?): Boolean = when (registry) {
+    "codebuddy-code" -> true
+    "doubao" -> true
+    "workbuddy" -> true
+    else -> false
 }

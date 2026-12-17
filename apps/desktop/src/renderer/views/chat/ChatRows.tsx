@@ -20,9 +20,9 @@ import { messageCopyItems, textCopyItem, type MessageMenu } from './use-image-ac
 import { callLength, relativeTime } from './chat-items'
 import { downloadItem } from './file-card'
 import { MarkdownText } from './Markdown'
-import { canReplyToPart, useSelectedPart, useSelectionAtMenu } from './selected-part'
+import { useSelectedPart, useSelectionAtMenu } from './selected-part'
 import { DecisionCard } from './DecisionCard'
-import { CommandText } from './CommandText'
+import { SentText } from './CommandText'
 import { rewindable } from '@shared/rewind'
 import { REWIND_ACTION, rewindItem } from './rewind'
 import { answerLine, offerOf } from '../bots/project-settings'
@@ -56,7 +56,7 @@ export const ChatRow = memo(function ChatRow({ entry, groupStart, chat, openTrac
 }) {
   const store = useStore()
   const selected = useSelectedPart()
-  const reply = onReply && isReplyable(entry) ? () => onReply(quoteOf(entry, canReplyToPart(store.hostVersion?.version) ? selected.part() : '')) : undefined
+  const reply = onReply && isReplyable(entry) ? () => onReply(quoteOf(entry, store.hostSupported ? selected.part() : '')) : undefined
   switch (entry.kind) {
     case 'user':
       return (
@@ -230,7 +230,7 @@ export function UserBubble({ entry, reply, rewind }: { entry: Entry; reply?: () 
             ]}
           >
             {entry.data.replyTo ? <QuoteRow quote={entry.data.replyTo} jumps /> : null}
-            {entry.data.text?.includes('/') ? <CommandText botId={entry.botId} text={entry.data.text} written={entry.data.from === 'host' || !!entry.data.mcp} /> : <span data-find-text>{entry.data.text}</span>}
+            <SentText entry={entry} />
           </Bubble>
         ) : null}
         {status && status !== 'sent' ? <UserStatus entry={entry} hovering={hovering} /> : null}

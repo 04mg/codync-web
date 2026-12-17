@@ -84,6 +84,9 @@ export function moveThreadsByStatus(storage: Pick<Storage, 'getItem' | 'setItem'
 
 moveThreadsByStatus()
 
+/** How a roster avatar shows its agent: its `original` picture as the face, or the `icon` with the logo as a badge. */
+export type AgentPortrait = 'original' | 'icon'
+
 export const prefs = {
   textSize: pref('conversationFontSize', DEFAULT_TEXT_SIZE),
   /** How the Bots list is laid out: under their computer's heading, and the bots in no section by status. */
@@ -126,6 +129,8 @@ export const prefs = {
   usageIconStyle: pref<'character' | 'original'>('usageIconStyle', 'character'),
   /** The roster marks each bot with its agent's logo while the bots run more than one agent. */
   agentLogos: pref('showAgentLogos', true),
+  /** Each bot's agent picture alone, or the chosen icon large with the agent's logo in the corner. */
+  agentPortrait: pref<AgentPortrait>('agentPortrait', 'icon'),
   onboardingDone: pref('macAccountOnboardingCompleted', false),
   /** Chose to go on without signing in; signing in ends it. */
   withoutAccount: pref('withoutAccount', false),
@@ -141,6 +146,8 @@ export const prefs = {
   appLanguage: pref<AppLanguage>('appLanguage', 'system'),
   /** The working pill unfolds the turn's thinking and steps; off keeps the chat to its messages. */
   thinkingDetails: pref('showThinkingDetails', false),
+  /** The chats show routines' run lines (`isRoutineStatus`); off leaves them out. */
+  routineRuns: pref('showRoutineRuns', true),
   /** The voice input shortcut's tap after its double tap: sends, or stops and keeps the words in the box. */
   voiceShortcutTap: pref<VoiceTap>('voiceShortcutTap', 'send'),
   /** The version this device last opened on, for What's new; `null` before it ever recorded one. */

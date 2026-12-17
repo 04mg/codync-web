@@ -5,6 +5,7 @@ mod agent;
 mod analytics;
 mod analytics_cli;
 mod api;
+mod ask;
 mod background;
 mod chat;
 mod cloud_cli;
@@ -27,6 +28,7 @@ mod pair_cli;
 mod prompt;
 mod remote;
 mod routines;
+mod sandbox;
 mod screen;
 mod send_cli;
 mod service;
@@ -223,9 +225,6 @@ enum Sub {
     /// service there).
     #[command(hide = true)]
     Keeper,
-    /// One workflow script, outside the host process. The host spawns this itself.
-    #[command(hide = true)]
-    WorkflowScript,
     /// Hold one agent's stdio so it outlives a host restart (`agent::shim`). The host spawns this itself.
     #[command(hide = true, name = "agent-shim")]
     AgentShim { socket: std::path::PathBuf },
@@ -408,8 +407,21 @@ fn write_token_file(token: &str) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // One workflow script, spawned by the host. It caps its address space, so it runs before any runtime threads exist.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == workflows::SCRIPT_WORKER_ARG) {
+        return workflows::script_worker();
+    }
+    // `sandbox-run <policy> -- <program…>`, which the host puts in front of a sandboxed agent's command line: it
+    // becomes the program, so it runs before any runtime threads exist.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == sandbox::RUN_ARG) {
+        sandbox::run_args(&std::env::args_os().skip(2).collect::<Vec<_>>());
+    }
+    host_main()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn host_main() -> Result<()> {
     // Every TLS connection (the relay, HTTPS) uses aws-lc-rs, also in builds that have ring too.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     agent::init_runtime();
@@ -548,7 +560,6 @@ async fn main() -> Result<()> {
             println!("Token rotated. Restart the host so local helpers pick it up.");
             Ok(())
         }
-        Sub::WorkflowScript => workflows::script_worker(),
         Sub::Mcp { server: McpServer::Connectors { bot, port } } => {
             mcp::serve(bot, port, mcp::Server::Connectors).await
         }
@@ -610,6 +621,8 @@ async fn serve(bind: Option<std::net::IpAddr>, port: u16) -> Result<()> {
     agent::shim::enable(&hub).await;
     // Before any actor starts, as each takes its own.
     hub.adoptions.restore(&hub).await;
+    agent::bypass_to_turbo::run(&hub).await;
+    agent::auth::seed_used(&hub.store).await;
     hub.start()?;
     network::start(&hub).await;
     analytics::host_started(&hub, service::started_by_service(), bind.is_loopback());

@@ -18,6 +18,8 @@ data class Bot(
     val name: String = "",
     val kind: String = "agent",
     val members: List<String> = emptyList(),
+    /** Set on a conversation between two bots, a `group` the lists don't show; null for any other chat. */
+    val conversation: BotConversation? = null,
     val description: String = "",
     val avatarColor: String = "blue",
     val avatarShape: String = "blob",
@@ -37,6 +39,8 @@ data class Bot(
     val fastModeSupport: String = "unknown",
     val fastModeIssue: String? = null,
     val notify: Boolean? = null,
+    /** This bot's level on every device (a [NotificationLevel] wire name); null follows each device's own. */
+    val notificationLevel: String? = null,
     val connectors: List<String> = emptyList(),
     val skills: List<String> = emptyList(),
     val computer: Boolean = false,
@@ -54,6 +58,21 @@ data class Bot(
     val harnessMemory: Boolean? = null,
     /** The harness keeps one memory for all its sessions that Codync can't turn off (Hermes Agent, Gemini CLI): every bot on it shares it. */
     val harnessMemoryShared: Boolean? = null,
+    /** Codync's own memory is on; off only beside the harness's own ([harnessMemory]). Null from an older host. */
+    val codyncMemory: Boolean? = null,
+    /** The bot remembers things about the user as a person, not only the work; null from an older host. */
+    val rememberPerson: Boolean? = null,
+    /** The bot keeps what the user says about themselves, as its switch and its memories make it (iOS `rememberingPerson`). */
+    val rememberingPerson: Boolean? = null,
+    /** Dreaming's own agent, login and model; null: the bot's own agent, on the model [dreamModelRule] picks. */
+    val dreamAgent: Fallback? = null,
+    /** Which model of the bot's agent dreaming runs on (`same`, `cheapest`, `perAgent`); null from an older host. */
+    val dreamModelRule: String? = null,
+    /** The model dreaming runs on for each agent id under Per agent. */
+    val dreamModels: Map<String, String>? = null,
+    /** Quiet minutes before dreaming runs, and messages it reads a run; null is the host's default (20, 15). */
+    val dreamIdleMinutes: Int? = null,
+    val dreamBatch: Int? = null,
     /** When Codync summarizes its chat; null where it doesn't (an agent it can't ask to, a group, an older host). */
     val compaction: Compaction? = null,
     /** The sizes its agent's window allows; null until the agent has told its window. */
@@ -97,12 +116,19 @@ data class Bot(
     val threadAgent: Fallback? = null,
     /** With Thread settings on, the threads' fallbacks; null from an older host (no Thread settings there). */
     val threadFallbacks: List<Fallback>? = null,
+    /** With Thread settings on, the threads' permissions (a mode id), Fast mode and summarizing; each null: the chat's
+     *  (Fast mode only on the chat's agent). */
+    val threadMode: String? = null,
+    val threadFastMode: Boolean? = null,
+    val threadCompaction: Compaction? = null,
     /** The fallback it runs on right now; null on its own agent. */
     val agentStep: AgentStep? = null,
     /** Agents of its chain resting now. */
     val resting: List<Resting> = emptyList(),
     /** The `/` commands of the agent it runs on now. Empty from an older host, and for a group. */
     val agentCommands: List<AgentCommand> = emptyList(),
+    /** Why side questions (`/side`) don't run for it on this computer (no OS sandbox holds its agent); null where they do. */
+    val sideUnavailable: String? = null,
     /** What it keeps running on the computer. Empty from an older host, and for a group. */
     val devServers: List<DevServer> = emptyList(),
     /** Its box ([WorkTask]): every live or waiting task in dispatch order, then the ones ended in the last day. Empty from a host before the box, and for a group. */
@@ -143,6 +169,10 @@ data class Bot(
     val worktreeMode: String? = null,
     /** Git is on the computer; null from an older host, which is counted as having it ([gitState]). */
     val gitInstalled: Boolean? = null,
+    /** Why its chat opens no plan thread here (the OS sandbox can't hold its agent there): its Plan items show it instead.
+     *  Null where plans open, and from an older host. */
+    @Serializable(with = PlanUnavailableSerializer::class)
+    val planUnavailable: PlanUnavailable? = null,
     /** How it stands outside its chat ([Outside]); null from an older host. */
     @Serializable(with = OutsideSerializer::class)
     val outside: Outside? = null,
@@ -152,6 +182,9 @@ data class Bot(
 ) {
     /** Whether its saved project [path] is in a git repository; false for one it hasn't saved yet. */
     fun isGitProject(path: String): Boolean = projects.zip(projectGitRepos).any { (project, git) -> project == path && git }
+
+    /** [rememberingPerson], or the switch from an older host that doesn't say. */
+    val remembersPerson: Boolean get() = rememberingPerson ?: rememberPerson ?: true
 
     /** The messages in the badge the user hasn't read: what `markRead` clears (waiting cards stay counted). */
     val unseen: Int get() = unread - waiting

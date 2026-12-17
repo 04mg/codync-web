@@ -1,8 +1,7 @@
 //! The models an agent offers, read from a session it opens for that alone.
 
-use super::{Started, probe_dir, start_with};
+use super::{Started, probe_dir, start_downloaded};
 use crate::LockExt;
-use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use codync_agent::acp::Incoming;
 use serde_json::{Value, json};
@@ -22,7 +21,7 @@ pub struct InFlight(Mutex<HashMap<InFlightKey, Slot>>);
 type Slot = Arc<OnceCell<Result<Value, String>>>;
 
 impl InFlight {
-    pub(super) async fn get(
+    pub(crate) async fn get(
         &self,
         backend: &str,
         login_profile: Option<&str>,
@@ -42,11 +41,12 @@ impl InFlight {
 }
 
 /// Discover the agent's advertised models in an isolated, prompt-free session.
-/// This uses the same credentials as actual bot sessions and never reads project files.
-pub async fn models(store: &Store, backend: &str, login_profile: Option<&str>) -> Result<Value> {
+/// This uses the same credentials as actual bot sessions and never reads project files, and doesn't install the agent.
+pub async fn models(hub: &crate::hub::Hub, backend: &str, login_profile: Option<&str>) -> Result<Value> {
     let login_profile = login_profile.filter(|s| !s.is_empty());
-    let running = crate::agent::login_profiles::hold(store, backend, login_profile)?;
-    let Started { acp, mut inbox, .. } = start_with(store, backend, login_profile, &[]).await?;
+    let running = crate::agent::login_profiles::hold(&hub.store, backend, login_profile)?;
+    let Started { acp, mut inbox, report, .. } = start_downloaded(&hub.store, backend, login_profile).await?;
+    crate::analytics::agent_server_started(hub, backend, report);
     let result = tokio::time::timeout(Duration::from_mins(1), async {
         let request = acp.request("session/new", json!({"cwd": probe_dir(), "mcpServers": []}));
         tokio::pin!(request);
@@ -116,6 +116,75 @@ mod tests {
         assert_eq!(ids(json!([{"id": "plan", "name": "Plan"}])), ["plan"], "its own modes stay its only ones");
     }
 
+    /// A registry agent nobody installed or used stays so, whichever way its build comes (an archive, npx, uvx): its
+    /// model list says it isn't installed, without fetching or running it. One a bot runs on still lists its models.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reading_models_never_installs_an_agent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let hub = crate::chat::calls::context::tests::hub();
+        let dir = std::env::temp_dir().join(format!("codync-probe-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = dir.join("ran");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/models_agent.py");
+        // Stand-ins for both runners: each leaves `ran` behind, then is an agent.
+        for runner in ["npx", "uvx"] {
+            let script = format!("#!/bin/sh\ntouch '{}'\nexec python3 '{}'\n", ran.display(), fixture.display());
+            std::fs::write(dir.join(runner), script).unwrap();
+            std::fs::set_permissions(dir.join(runner), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The lookup finds the stand-ins, and the launch runs them rather than the computer's own.
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+        let package = |name: &str| json!({"package": name, "env": {"PATH": path}});
+        let platforms = ["darwin-aarch64", "darwin-x86_64", "linux-aarch64", "linux-x86_64"];
+        // Nothing listens on port 9: a download would fail, never install.
+        let build = json!({"archive": "http://127.0.0.1:9/agent.tar.gz", "cmd": "./agent"});
+        let binary: serde_json::Map<String, Value> =
+            platforms.iter().map(|p| ((*p).to_owned(), build.clone())).collect();
+        let agent = |id: &str, distribution: Value| json!({"id": id, "name": id, "version": "1.0.0", "distribution": distribution});
+        let registry = json!({"agents": [
+            agent("probe-only-archive", json!({"binary": binary})),
+            agent("probe-only-npx", json!({"npx": package("codync-probe-only@1.0.0")})),
+            agent("probe-only-uvx", json!({"uvx": package("codync-probe-only==1.0.0")})),
+        ]});
+        let data = crate::service::data_dir();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("registry.json"), registry.to_string()).unwrap();
+
+        let search_path = codync_agent::backends::TestSearchPath::set(dir.clone());
+        let mut answers = Vec::new();
+        for id in ["probe-only-archive", "probe-only-npx", "probe-only-uvx"] {
+            answers.push((id, models(&hub, id, None).await.map_err(|e| e.to_string())));
+        }
+        let ran_unused = ran.exists();
+        let bot = json!({"id": "uses-uvx", "name": "b", "backend": "probe-only-uvx", "cwd": dir});
+        hub.store.save_bot(&serde_json::from_value(bot).unwrap()).unwrap();
+        let configured = models(&hub, "probe-only-uvx", None).await;
+        hub.store.set_session("uses-uvx", Some("s1")).unwrap();
+        // Its agent may have been changed while the last one's session is still there.
+        let changed = models(&hub, "probe-only-uvx", None).await;
+        let ran_unused = ran_unused || ran.exists();
+        // What its first start on it notes (`auth/used.rs`).
+        hub.store.kv_set("agent.used.probe-only-uvx", "1").unwrap();
+        let used = models(&hub, "probe-only-uvx", None).await;
+        drop(search_path);
+        std::fs::remove_file(data.join("registry.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (id, answer) in answers {
+            assert_eq!(
+                answer.unwrap_err(),
+                format!("{id} isn't installed yet: Codync downloads it the first time a bot starts on it")
+            );
+            assert!(!data.join("agents").join(id).exists(), "{id}: nothing was installed");
+        }
+        assert!(!ran_unused, "neither npx nor uvx ran");
+        assert!(configured.is_err(), "a bot that never started on it hasn't installed it");
+        assert!(changed.is_err(), "a session says nothing of the agent a running host's bot is on");
+        assert_eq!(used.unwrap()["models"][0]["id"], "default-flash", "a bot runs on it");
+    }
+
     #[tokio::test]
     async fn asks_at_once_start_the_agent_once_and_later_ones_again() {
         let lists = InFlight::default();
@@ -173,7 +242,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("codync-models-hold-unit-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let store = Store::open(std::path::Path::new(":memory:")).expect("memory store");
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).expect("memory store");
         let own = login_profiles::add(&store, "not-installed-test-agent", Kind::ApiKey).await.expect("own profile");
         let own_id = own["id"].as_str().expect("own id").to_owned();
         let other = login_profiles::add(&store, "claude", Kind::ApiKey).await.expect("other profile");
@@ -182,7 +251,7 @@ mod tests {
         let hub = Hub::new(store, "models-hold-unit".into(), identity, "test".into(), 0);
 
         // Missing profile fails cleanly with the same message as `start_with`.
-        let missing_err = models(&hub.store, "not-installed-test-agent", Some("missing-profile"))
+        let missing_err = models(&hub, "not-installed-test-agent", Some("missing-profile"))
             .await
             .expect_err("missing profile should fail");
         assert!(missing_err.to_string().contains("removed from this computer"), "{missing_err:#}");
@@ -193,7 +262,7 @@ mod tests {
         assert!(cross.is_none(), "another agent's profile runs on default login without holding");
 
         // `models()` acquires `Running` in `hold`, then drops it when `start_with` fails so removal succeeds.
-        let start_err = models(&hub.store, "not-installed-test-agent", Some(&own_id))
+        let start_err = models(&hub, "not-installed-test-agent", Some(&own_id))
             .await
             .expect_err("unknown backend should fail in start_with");
         assert!(start_err.to_string().contains("isn't set up"), "{start_err:#}");
