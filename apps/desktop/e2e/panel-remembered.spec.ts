@@ -1,5 +1,5 @@
 import { test, expect, type Locator, type Page } from '@playwright/test'
-import { animationsDone, api, attach, echoBot, holdTask, openPage, planUnavailable, rosterRow, setViewport, sidePanel, withPrefs, workBot } from './sandbox.ts'
+import { animationsDone, api, attach, echoBot, holdTask, openPage, planUnavailable, rosterRow, setViewport, sidePanel, taskRow, withPrefs, workBot } from './sandbox.ts'
 
 // Each conversation keeps its side panel as it was left (open or closed, maximized or not) while the app runs.
 
@@ -91,7 +91,7 @@ test('each bot keeps its panel as it was left: open, maximized or closed', async
 test('in a window too narrow for both, coming back shows the conversation, and the panel again once there is room', async ({}, info) => {
   const { browser, page } = await attach()
   const cdp = await page.context().newCDPSession(page)
-  const restore = await withPrefs(page, { ...PREFS, sidebarWidth: 240 })
+  const restore = await withPrefs(page, { ...PREFS, desktopSidebarWidth: 240 })
   const [a, b] = ['A', 'B'].map((n) => `Narrow ${n} ${Date.now()}`) as [string, string]
   const ids: string[] = []
   try {
@@ -257,7 +257,7 @@ test("a thread without a bot keeps its panel's tabs but its terminals, and a thr
     await openPage(page, 'Bots')
     await show(page, name)
     await toggle(page).click()
-    await sidePanel(page).locator('.work-row', { hasText: name }).first().click()
+    await taskRow(sidePanel(page), name).click()
     const tab = sidePanel(page).first().locator('.thread-chat')
     await expect(tab.locator('.conversation')).toBeVisible()
     await expect(tab.locator('.conversation')).not.toHaveAttribute('inert', '')

@@ -16,7 +16,7 @@ import kotlinx.serialization.json.put
 // Pairing and the links notifications, widgets and other apps open.
 
 /**
- * Pairs with the computer in a `codync://pair` link: scanned or pasted ([PairedVia.Qr]) or opened from outside ([PairedVia.Link]).
+ * Pairs with the computer in a `codync://pair` link: scanned or pasted ([PairedVia.Qr]), or opened from outside and agreed to ([PairedVia.Link]).
  * A short code typed from the computer ([Pairing.shortCode]) is turned into its link by the cloud first.
  */
 internal fun AccountStore.pair(text: String, via: PairedVia) {
@@ -25,13 +25,14 @@ internal fun AccountStore.pair(text: String, via: PairedVia) {
         state.first { !it.loading }
         mutableState.update { it.copy(pairing = true, error = null) }
         try {
-            val link = Pairing.shortCode(text)?.let { code -> (cloud ?: throw IOException(SIGN_IN_FOR_SHORT_CODE)).pairingLink(code) } ?: text
+            val link = Pairing.shortCode(text)?.let { code -> (cloud ?: throw PairingStop(PairingCause.ShortCodeNeedsAccount, SIGN_IN_FOR_SHORT_CODE)).pairingLink(code) } ?: text
             val client = cloud
             // Signed out: not over the Codync relay, and only a computer in no account lets it in (iOS `AccountStore.pair`).
             val pairing = Pairing.parse(link, BuildConfig.URL_SCHEME).let { if (client == null && relayHost(it.computer.cloud) == null) it.withoutRelay else it }
-            if (pairing.computer.urls.isEmpty() && pairing.computer.cloud == null) throw IOException(NO_DIRECT_ADDRESS)
+            if (pairing.computer.urls.isEmpty() && pairing.computer.cloud == null) throw PairingStop(PairingCause.NoDirectAddress, NO_DIRECT_ADDRESS)
             val old = state.value.computers.firstOrNull { it.id == pairing.computer.id }
-            require(old == null || old.signKey == pairing.computer.signKey) { "This computer's identity changed. Start over before pairing again." }
+            // Turned away as the computer would (iOS: `unauthorized`).
+            if (old != null && old.signKey != pairing.computer.signKey) throw SecurityException("This computer's identity changed. Start over before pairing again.")
             val identity = withContext(Dispatchers.IO) { local.identity() }
             mutableState.update { it.copy(pairingCheck = pairing.checkCode(identity)) }
             val certificate = client?.let { accountProof() }
@@ -52,13 +53,41 @@ internal fun AccountStore.pair(text: String, via: PairedVia) {
             }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
-            val reason = PairingFailure.of(error)
-            Analytics.capture(AnalyticsEvent.PairingFailed(reason))
-            mutableState.update { it.copy(pairingUnreachable = reason == PairingFailure.Unreachable || reason == PairingFailure.Timeout) }
-            showError(error)
+            pairingFailed(error)
         }
         finally { mutableState.update { it.copy(pairing = false, pairingCheck = null) } }
     }
+}
+
+/** Records why pairing failed and shows it. */
+private fun AccountStore.pairingFailed(error: Exception) {
+    val failed = AnalyticsEvent.PairingFailed.of(error)
+    Analytics.capture(failed)
+    mutableState.update { it.copy(pairingUnreachable = failed.reason == PairingFailure.Unreachable || failed.reason == PairingFailure.Timeout) }
+    showError(error)
+}
+
+/**
+ * A pairing link opened from outside the app (a page, a message, the camera app) pairs only once the user says so (iOS
+ * `AccountStore.askToPair`). It asks once the account has loaded: loading another one drops the question.
+ */
+internal fun AccountStore.askToPair(link: String) {
+    linkJob?.cancel()
+    linkJob = viewModelScope.launch {
+        // Offline, the account may not load in time: the question then stands over the one that is there.
+        withTimeoutOrNull(30_000) { activated() } ?: state.first { !it.loading }
+        try {
+            val asked = PairingLink(link, Pairing.parse(link, BuildConfig.URL_SCHEME))
+            mutableState.update { it.asking(asked) }
+        } catch (error: PairingProblem) { pairingFailed(error) }
+    }
+}
+
+/** The answer to [askToPair]'s question. */
+internal fun AccountStore.answerPairingLink(answer: PairingLinkAnswer) {
+    val asked = mutableState.getAndUpdate { it.copy(pairingLink = null) }.pairingLink ?: return
+    Analytics.capture(AnalyticsEvent.PairingLinkAnswered(answer))
+    if (answer == PairingLinkAnswer.Pair) pair(asked.link, PairedVia.Link)
 }
 
 /**
@@ -75,7 +104,7 @@ private suspend fun AccountStore.accountProof(): DeviceCertificate {
         null
     }
     val proof = fresh ?: cached?.takeIf { it.expiresAt > System.currentTimeMillis() }
-        ?: throw IOException(NO_PROOF)
+        ?: throw PairingStop(PairingCause.NoCertificate, NO_PROOF)
     deviceCertificate = proof
     return proof
 }

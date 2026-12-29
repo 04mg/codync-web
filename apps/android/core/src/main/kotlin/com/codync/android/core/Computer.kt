@@ -7,6 +7,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Serializable
@@ -22,7 +23,7 @@ data class Computer(
     /** The badge color picked on this phone (an `AvatarPalette` id). */
     val color: String? = null,
     /** How much this computer pushes to this phone, picked on its card. */
-    val notificationLevel: NotificationLevel = NotificationLevel.All,
+    val notificationLevel: NotificationLevel = NotificationLevel.Important,
 ) {
     /** Keeps what this phone picked (color, route, push) over a newer copy from pairing or the account (iOS `keepDevicePicks`). */
     fun keepingDevicePicks(previous: Computer?): Computer =
@@ -92,3 +93,11 @@ internal fun isCloudUrl(value: String): Boolean {
     return (url.isHttps || local) && url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null
 }
 
+/** The host of a web address, and its port unless it is the scheme's own, read by the parser that checks an address and
+ *  connects to it: `java.net.URI` finds no host in some it takes (`http://my_host`). */
+data class WebHost(val name: String, val port: Int?) {
+    companion object {
+        fun of(address: String): WebHost? =
+            address.toHttpUrlOrNull()?.let { url -> WebHost(url.host, url.port.takeIf { it != HttpUrl.defaultPort(url.scheme) }) }
+    }
+}

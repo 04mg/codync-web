@@ -85,7 +85,7 @@ export async function installBridge() {
       onPresence: none,
     },
     // Alerts reach the browser through its own tab notifications (`browser.notifications`).
-    notifications: { supported: false, level: async () => 'off' as const, setLevel: async () => 'off' as const, show() {} },
+    notifications: { supported: false, level: async () => 'off' as const, setLevel: async () => 'off' as const, blocked: async () => false, openSettings: async () => {}, show() {} },
     account: {
       state: async (): Promise<AccountState> => account.state,
       onChange: (cb) => account.onChange(cb),
@@ -95,7 +95,7 @@ export async function installBridge() {
       token: () => account.sessionToken(),
       email: account.email,
     },
-    speech: { available: false, locales: () => [], start() {}, stop() {}, onEvent: none, shortcut: async () => 'off', setShortcut: async () => 'off', setCalling() {} },
+    speech: { available: false, languages: async () => ({ ids: [], picked: null }), start() {}, stop() {}, cancelDownload() {}, onEvent: none, shortcut: async () => 'off', setShortcut: async () => 'off', setCalling() {} },
     ssh: {
       state: async () => ({ profiles: [], status: {}, attachments: [], needsLinger: [] }),
       onChange: none,
@@ -152,6 +152,7 @@ export async function installBridge() {
       },
     },
     files,
+    textMenu: { onOpen: none, edit() {}, learn: async () => false },
     app: {
       attended: async () => attended(),
       onAttended: (cb) => {
@@ -161,8 +162,10 @@ export async function installBridge() {
       },
       remoteKeyboard() {},
       reportError: (report) => console.error('Codync error', report),
-      openExternal: (url) => {
-        if (/^https?:\/\//i.test(url) || /^mailto:/i.test(url)) window.open(url, '_blank', 'noopener,noreferrer')
+      openExternal: async (url) => {
+        if (!(/^https?:\/\//i.test(url) || /^mailto:/i.test(url))) return false
+        window.open(url, '_blank', 'noopener,noreferrer')
+        return true
       },
       copy: (text) => void navigator.clipboard?.writeText(text).catch(() => {}),
       pickFiles,

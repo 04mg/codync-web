@@ -15,6 +15,7 @@ mod threads;
 
 pub use access::Level;
 
+use crate::chat::work;
 use crate::hub::Hub;
 use crate::store::BotConfig;
 use access::{Admitted, Code, Refusal};
@@ -36,6 +37,8 @@ pub struct Caller<'a> {
     pub principal: &'a Principal,
     /// Made only by `access::admit`: no handler runs for a call that didn't pass it.
     pub admitted: &'a Admitted,
+    /// What the call asked to be held to itself (`accessLimit`).
+    pub limit: Option<Level>,
 }
 
 impl Caller<'_> {
@@ -88,9 +91,10 @@ pub fn tools() -> Vec<Value> {
     schema::tools()
 }
 
-/// Whether `tool` is one of the worker tools.
-pub fn has(tool: &str) -> bool {
-    access::class(tool, &Value::Null).is_some_and(|class| class != access::Class::Messages)
+/// Whether a call of `tool` with `args` is one of the worker tools': `send_message` is by whom it goes to, a thread's
+/// under the threads' rules, anyone else's under the messaging tools'.
+pub fn has(tool: &str, args: &Value) -> bool {
+    access::class(tool, args).is_some_and(|class| class != access::Class::Messages)
 }
 
 /// Runs worker tool `tool` for `principal`, after it is admitted, and keeps the call in the audit. For a client that
@@ -156,12 +160,13 @@ async fn admitted(hub: &Arc<Hub>, principal: &Principal, tool: &str, args: &Valu
     let limit = level_arg(args, "accessLimit")?;
     let ceiling = access::ceiling(principal.approved, limit);
     let admitted = access::admit(tool, args, ceiling, &principal.scopes)?;
-    let me = Caller { principal, admitted: &admitted };
+    let me = Caller { principal, admitted: &admitted, limit };
     match tool {
         "worker_capabilities" => capabilities::capabilities(hub, &me, args).await,
         "thread_list" => threads::list(hub, &me, args).await,
         "thread_launch" => threads::launch(hub, &me, args).await,
-        "thread_send" => threads::send(hub, &me, args).await,
+        work::SEND => threads::send(hub, &me, args).await,
+        "thread_update" => threads::update(hub, &me, args).await,
         "thread_wait" => threads::wait(hub, &me, args).await,
         "thread_read" => threads::read(hub, &me, args),
         "thread_steer" => threads::steer(hub, &me, args).await,

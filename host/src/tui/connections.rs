@@ -1,7 +1,10 @@
 //! Connection requests remain actionable in a terminal. Secrets stay in masked setup fields.
 use super::app::{After, App, Editor, Entry, Overlay};
+use super::l10n::{fill, tr};
 use super::manage::{Fields, Input, Submit, choice_label, missing_runtime};
 use serde_json::{Value, json};
+
+const LINK_COPIED: &str = "Sign-in link copied. Finish in the browser, then Enter checks. Ctrl+X cancels.";
 
 #[derive(Clone, Copy)]
 pub enum Step {
@@ -43,18 +46,21 @@ pub fn fields(entry: &Entry) -> Fields {
     let (step, inputs) = match request["kind"].as_str() {
         Some("login") => (
             Step::Credentials,
-            vec![input("username", "Username / email", false, true), input("value", "Password / op://", true, true)],
+            vec![
+                input("username", "Username or email", false, true),
+                input("value", "Password or op:// reference", true, true),
+            ],
         ),
         Some("secret") => (
             Step::Credentials,
-            vec![input("value", request["field"].as_str().unwrap_or("Credential / op://"), true, true)],
+            vec![input("value", request["field"].as_str().unwrap_or("Credential or op:// reference"), true, true)],
         ),
         Some("app") => (Step::AppStart, vec![]),
         _ if request["connectorId"].is_string() => (Step::Installed, vec![]),
         _ => (Step::Catalog, vec![]),
     };
     Fields {
-        title: request["title"].as_str().unwrap_or("Connect service").into(),
+        title: request["title"].as_str().unwrap_or("Connection").into(),
         note: NOTE.into(),
         choices: vec![],
         choice: 0,
@@ -202,7 +208,7 @@ impl App {
                     .map(|o| choice_label(o["id"].as_str().unwrap_or("Setup").to_owned(), o))
                     .collect();
                 if f.choices.is_empty() {
-                    f.error = Some("No supported setup options".into());
+                    f.error = Some("Codync can't set this connector up here.".into());
                     return;
                 }
                 c.metadata = value;
@@ -223,7 +229,7 @@ impl App {
                         .unwrap_or(Value::Null)
                 };
                 if connector.is_null() {
-                    f.error = Some("Connector is no longer installed".into());
+                    f.error = Some("This connector is no longer installed.".into());
                     return;
                 }
                 c.request["connectorId"] = connector["id"].clone();
@@ -234,7 +240,7 @@ impl App {
                 f.cursor = 0;
                 if connector["auth"] == "signedOut" {
                     c.step = Step::Authorize;
-                    f.choices = vec!["Sign in".into(), "Check connection".into()];
+                    f.choices = vec!["Sign in".into(), "Check again".into()];
                     f.choice = 0;
                 } else {
                     c.step = Step::Finish;
@@ -249,16 +255,15 @@ impl App {
                 // A sign-in with a code (GitHub): the code is what to paste on the page.
                 if let Some(code) = value["code"].as_str() {
                     super::app::copy(code);
-                    f.note = if opened {
+                    let next = tr(if opened {
                         "Code {code} copied. Paste it on the sign-in page, then Enter checks. Ctrl+X cancels."
                     } else {
                         "Code {code} copied: paste it at {url}, then Enter checks. Ctrl+X cancels."
-                    }
-                    .replace("{code}", code)
-                    .replace("{url}", url);
+                    });
+                    f.note = fill(&next, &[("code", code), ("url", url)]);
                 } else {
                     super::app::copy(url);
-                    f.note = "Sign-in link copied. Finish in browser, then Enter checks. Ctrl+X cancels.".into();
+                    f.note = LINK_COPIED.into();
                 }
             }
             Step::AppStart | Step::AppCheck => {
@@ -286,16 +291,13 @@ impl App {
                             .collect();
                     }
                     c.step = Step::AppCheck;
-                    f.note = "Complete sign-in, then Enter checks. Ctrl+X cancels.".into();
                     if let Some(url) = value["url"].as_str() {
+                        f.note = LINK_COPIED.into();
                         super::app::copy(url);
                         super::manage::open_browser(url, &self.url);
                     }
                     if matches!(step, Step::AppCheck) {
-                        f.error = Some(format!(
-                            "Connection status: {}. Finish signing in and check again.",
-                            value["status"].as_str().unwrap_or("pending")
-                        ));
+                        f.error = Some("Not connected yet. Finish signing in, then check again.".into());
                     }
                 }
             }
@@ -502,15 +504,34 @@ mod tests {
         app.backends =
             vec![json!({"id":"claude","signedIn":true,"loginProfileSignIn":"terminal","loginProfiles":profiles})];
         app.open_connection();
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if let Some(call) = sign_in() {
-                    return call;
+        let asked = async || {
+            let call = async {
+                loop {
+                    if let Some(call) = sign_in() {
+                        return call;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), call)
+                .await
+                .expect("the sign-in terminal is asked for")
+        };
+        assert_eq!(asked().await["body"]["loginProfile"], "a1");
+
+        // Only a terminal on the computer's own screen asks for its browser; another gets the code any device can use.
+        for browser in [false, true] {
+            app.browser_sign_in = browser;
+            for login_profile in [None, Some("a1")] {
+                calls.locked().clear();
+                match login_profile {
+                    Some(id) => app.sign_in_login_profile("claude", id),
+                    None => app.start_setup("claude", "login", None, &json!({"cols": 80, "rows": 24})),
+                }
+                let call = asked().await;
+                assert_eq!(call["body"]["loginMode"] == "browser", browser, "{call}");
             }
-        });
-        assert_eq!(asked.await.expect("the sign-in terminal is asked for")["body"]["loginProfile"], "a1");
+        }
         server.abort();
     }
 

@@ -5,10 +5,10 @@
 import { HostError, type HostRoute, type HostTransport } from '../renderer/client/host-client'
 import { ChannelError, type ChannelTransport } from './channel/transport'
 
-export function hostError(error: unknown): HostError {
+export function hostError(error: unknown, method: string | null = null): HostError {
   if (error instanceof HostError) return error
-  if (error instanceof ChannelError) return new HostError(error.status, error.message, null, error.versionRefusal, error.offline)
-  return new HostError(0, error instanceof Error ? error.message : String(error))
+  if (error instanceof ChannelError) return new HostError(error.status, error.message, null, error.versionRefusal, method, error.offline)
+  return new HostError(0, error instanceof Error ? error.message : String(error), null, null, method)
 }
 
 export class ChannelHostTransport implements HostTransport {
@@ -18,7 +18,7 @@ export class ChannelHostTransport implements HostTransport {
     try {
       return await this.channel.call(method, body, timeoutMs)
     } catch (error) {
-      throw hostError(error)
+      throw hostError(error, method)
     }
   }
 

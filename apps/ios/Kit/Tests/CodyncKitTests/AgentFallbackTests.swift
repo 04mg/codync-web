@@ -19,13 +19,14 @@ private func updateBody(_ draft: BotDraft) throws -> [String: Any] {
     let soon = Int64(Date.now.addingTimeInterval(3600).timeIntervalSince1970 * 1000)
     let b = try bot("""
     {"id":"b","backend":"claude","fallbacks":[{"backend":"codex","model":"gpt-5.5","modelOptions":{"effort":"high"}},{"backend":"gemini","model":null}],
-     "selfFallbacks":false,"agentStep":{"step":1,"agent":"codex","model":"gpt-5.5","since":1,"reason":"usageLimit"},
+     "mode":"bypassPermissions","runningMode":"workspace","selfFallbacks":false,"agentStep":{"step":1,"agent":"codex","model":"gpt-5.5","since":1,"reason":"usageLimit"},
      "resting":[{"agent":"claude","until":\(soon),"reason":"usageLimit"},{"agent":"gemini","until":1,"reason":"signedOut"}]}
     """)
     #expect(b.fallbacks?.map(\.backend) == ["codex", "gemini"])
     #expect(b.fallbacks?.first?.modelOptions == ["effort": "high"])
     #expect(b.fallbacks?.last?.model == nil && b.fallbacks?.last?.modelOptions == [:])
     #expect(b.selfFallbacks == false)
+    #expect(b.runningMode == "workspace" && b.mode == "bypassPermissions")
     #expect(b.agentStep?.agent == "codex" && b.agentStep?.reason == "usageLimit")
     #expect(b.rest(of: AgentLogin(backend: "claude"))?.line.hasPrefix("Usage resets ") == true)
     // A rest whose time has passed is over, whatever the host last said.
@@ -58,6 +59,10 @@ private func updateBody(_ draft: BotDraft) throws -> [String: Any] {
     func entry(_ data: String) throws -> Entry {
         try JSONDecoder().decode(Entry.self, from: Data(#"{"id":"e","seq":1,"botId":"b","rev":1,"kind":"notice","turn":1,"createdAt":0,"updatedAt":0,"data":\#(data)}"#.utf8))
     }
+    let move = try entry(#"{"agentSwitch":{"fromName":"Claude · Opus","toName":"Claude · Sonnet","label":"Usage limit","reason":"usageLimit","resetsAt":5}}"#)
+    #expect(move.data.agentSwitch?.switchNote?.contains(" · ") == true)
+    let returned = try entry(#"{"agentSwitch":{"fromName":"Codex","toName":"Claude","label":"Switched back","back":true,"reason":"usageLimit","resetsAt":5}}"#)
+    #expect(returned.data.agentSwitch?.switchNote == L10n.tr("Switched back"))
     let line = try entry(#"{"text":"Claude Code reached its usage limit (resets in 2 h). Codex carried on.","style":"info","agentSwitch":{"from":"claude","to":"codex","back":false,"reason":"usageLimit","resetsAt":5,"carried":"This turn so far"}}"#)
     #expect(line.isChat && line.data.agentSwitch?.to == "codex" && line.data.agentSwitch?.carried == "This turn so far")
     let back = try entry(#"{"text":"Back on Claude Code.","style":"info","agentSwitch":{"from":"codex","to":"claude","back":true,"reason":null,"resetsAt":null,"carried":null}}"#)
@@ -264,13 +269,23 @@ private let claudeJSON = #"{"id":"claude","name":"Claude Code","available":true,
     #expect(codex.loginSeats(label: "Codex", on: AgentLogin(backend: "claude")) == [LoginSeat(login: AgentLogin(backend: "codex"), agent: "Codex")])
 }
 
-@Test func aChatsBoxLeavesOutADefaultLoginWaitingOnASignIn() throws {
+@Test func aDefaultLoginThatIsNotThereIsLeftOut() throws {
     var claude = try JSONDecoder().decode(Backend.self, from: Data(claudeJSON.utf8))
-    #expect(claude.readyLogins(on: AgentLogin(backend: "codex")) == nil, "signed in: the usual logins")
+    func logins(on: AgentLogin) -> [String?] { claude.loginSeats(label: "Claude Code", on: on).map(\.login.loginProfile) }
     claude.signedIn = false
-    #expect(claude.readyLogins(on: AgentLogin(backend: "codex")) == claude.loginProfileChoices(picked: nil).map(\.id))
-    #expect(claude.readyLogins(on: AgentLogin(backend: "claude")) == nil, "the one in use stays")
-    #expect(claude.readyLogins(on: AgentLogin(backend: "claude", loginProfile: "a2"))?.contains(nil) == false)
+    #expect(logins(on: AgentLogin(backend: "codex")) == ["a1", "a3"], "an older host: signed out is enough")
+    #expect(logins(on: AgentLogin(backend: "claude")) == [nil, "a1", "a3"], "the one in use stays")
+    #expect(logins(on: AgentLogin(backend: "claude", loginProfile: "a2")) == ["a1", "a2", "a3"])
+    claude.defaultLogin = true
+    #expect(logins(on: AgentLogin(backend: "codex")) == [nil, "a1", "a3"], "the host decides")
+}
+
+@Test func anAgentWithoutALoginIsNotListedUnlessItIsInUse() throws {
+    let dirac = try JSONDecoder().decode(Backend.self, from: Data(#"{"id":"dirac","name":"Dirac","available":true,"command":"","installHint":"","defaultLogin":false,"loginProfiles":[]}"#.utf8))
+    let claude = BotFallback(backend: "claude")
+    #expect(dirac.loginSeats(label: "Dirac", on: claude.login).isEmpty)
+    #expect(dirac.loginSeats(label: "Dirac", on: AgentLogin(backend: "dirac")).map(\.login) == [AgentLogin(backend: "dirac")])
+    #expect(BotFallback.addChoices([dirac], head: claude, taken: [claude]) { _ in nil }.isEmpty)
 }
 
 @Test func aStepPickedInPlaceGetsItsOwnBackOnItsOwnAgent() throws {
@@ -375,6 +390,8 @@ private let claudeJSON = #"{"id":"claude","name":"Claude Code","available":true,
     #expect(b.resting.rest(of: claude, model: "claude-sonnet-4-5") == nil)
     #expect(b.resting.rest(of: AgentLogin(backend: "claude", loginProfile: "w"), model: "claude-opus-4-5") == nil)
     #expect(b.resting.rest(of: claude, model: nil) == nil)
+    #expect(b.resting.first?.shortLine.hasPrefix("Resets ") == true)
+    #expect(AgentRest(agent: "claude", until: 0, reason: "signedOut").shortLine == "Signed out")
 }
 
 @Test func resendAndModelFallbackNoticesDecodeLeniently() throws {
@@ -471,4 +488,36 @@ private let claudeJSON = #"{"id":"claude","name":"Claude Code","available":true,
     #expect(custom.threadFastMode == false && custom.threadMode == "plan")
     let set = try bot(#"{"id":"b","backend":"claude","threadAgent":{"backend":"codex"},"threadFallbacks":[],"threadMode":"auto","threadFastMode":false,"threadCompaction":90000}"#)
     #expect(set.threadMode == "auto" && set.threadFastMode == false && set.threadCompaction == .tokens(90_000))
+}
+
+@Test func plusOffersALoginTheChainHasAgainOnAModelItDoesntRunUntilTheyRunOut() throws {
+    let claude = try JSONDecoder().decode(Backend.self, from: Data(#"{"id":"claude","name":"Claude Code","available":true,"command":"claude","installHint":""}"#.utf8))
+    let codex = try JSONDecoder().decode(Backend.self, from: Data(#"{"id":"codex","name":"Codex","available":true,"command":"codex","installHint":""}"#.utf8))
+    func listed(_ ids: [String]) throws -> AgentModels {
+        let models = ([#"{"id":"default","name":"Default (recommended)"}"#] + ids.map { #"{"id":"\#($0)","name":"\#($0.uppercased())"}"# }).joined(separator: ",")
+        return try JSONDecoder().decode(AgentModels.self, from: Data(#"{"models":[\#(models)]}"#.utf8))
+    }
+    let codexModels = try listed(["o3", "o4"])
+    let head = BotFallback(backend: "claude", model: "opus")
+    let onCodex = [head, BotFallback(backend: "codex")]
+    func steps(_ chain: [BotFallback], _ models: (AgentLogin) -> AgentModels?, head: BotFallback = head) -> [String] {
+        BotFallback.addChoices([claude, codex], head: head, taken: chain, models: models)
+            .map { "\($0.step.backend):\($0.step.model ?? "-")\($0.unknown ? "?" : "")" }
+    }
+    let withCodex = { (login: AgentLogin) in login.backend == "codex" ? codexModels : nil }
+    #expect(steps(onCodex, withCodex) == ["claude:-", "codex:o3"])
+    // Added twice, the same login goes on to its next model; once it runs every one it isn't offered.
+    #expect(steps(onCodex + [BotFallback(backend: "codex", model: "o3")], withCodex) == ["claude:-", "codex:o4"])
+    #expect(steps(onCodex + [BotFallback(backend: "codex", model: "o3"), BotFallback(backend: "codex", model: "o4")], withCodex) == ["claude:-"])
+    // Its list not loaded yet: offered but not to be picked (it would repeat a step), never taken for used up.
+    #expect(steps(onCodex) { _ in nil } == ["claude:-", "codex:-?"])
+    // The head on the agent's default: its own login comes again on the first listed model it doesn't run.
+    let onDefault = BotFallback(backend: "claude")
+    let claudeModels = try listed(["sonnet", "opus"])
+    #expect(steps([onDefault], { $0.backend == "claude" ? claudeModels : nil }, head: onDefault) == ["claude:sonnet", "codex:-"])
+    // A row moved to a login keeps its model there unless another step runs it.
+    let keep = BotFallback(backend: "codex", loginProfile: "p", model: "o3", modelOptions: ["effort": "high"])
+    #expect(BotFallback.landing(on: AgentLogin(backend: "codex"), taken: onCodex, models: codexModels, keep: keep)
+        == .step(BotFallback(backend: "codex", model: "o3", modelOptions: ["effort": "high"])))
+    #expect(BotFallback.landing(on: AgentLogin(backend: "codex"), taken: onCodex + [BotFallback(backend: "codex", model: "o3"), BotFallback(backend: "codex", model: "o4")], models: codexModels) == .used)
 }

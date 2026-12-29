@@ -10,7 +10,7 @@
 // this origin); requests to the cloud are signed here with this browser's device key for the account.
 
 import type { AccountState, EmailSignInBridge } from '@shared/ipc'
-import type { SignInFailure } from '@shared/analytics'
+import type { SignInEnd } from '@shared/analytics'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { b64url, signRequest, utf8Encoder } from './channel/crypto'
 import { deviceKey } from './channel/device-key'
@@ -167,9 +167,9 @@ export class WebAccount {
   }
 
   /** Apple or Google sign-in needs the apps' redirect: the browser offers the emailed code instead. */
-  async signInWithProvider(): Promise<SignInFailure | null> {
+  async signInWithProvider(): Promise<SignInEnd | null> {
     this.set({ error: 'Sign in with the code we email you.' })
-    return 'error'
+    return { reason: 'error', cause: 'other' }
   }
 
   readonly email: EmailSignInBridge = {

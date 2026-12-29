@@ -96,6 +96,15 @@ pub struct Principal {
     pub via: Option<String>,
     /// The session on this computer a call without a token came from: its `clientRequestId`s are its own.
     pub session: Option<String>,
+    /// Where the answers to what it sends wait (none in a call that sends nothing).
+    pub inbox: Option<Inbox>,
+}
+
+/// Where a caller's answers wait, and whose running requests they are (`assistant::Asker`).
+#[derive(Clone, Debug)]
+pub struct Inbox {
+    pub asker: String,
+    pub mailbox: String,
 }
 
 impl Principal {
@@ -113,6 +122,7 @@ impl Principal {
             plain_threads: true,
             via: None,
             session: None,
+            inbox: None,
         }
     }
 
@@ -178,6 +188,39 @@ fn change<T>(store: &Store, f: impl FnOnce(&mut Vec<Client>) -> Result<T>) -> Re
 /// The apps still let in, `(id, label)`, for the access rules' Apps.
 pub fn active(store: &Store) -> Vec<(String, String)> {
     load(store).into_iter().filter(|c| c.revoked_at.is_none()).map(|c| (c.id, c.label)).collect()
+}
+
+/// Whether active, non-expired app `id` has `scope`.
+pub fn has_scope(store: &Store, id: &str, scope: Scope) -> bool {
+    working(store, id).is_some_and(|c| c.scopes.contains(&scope))
+}
+
+/// Whether active, non-expired app `id` may reach `bot` at all (its access rules then say how far).
+pub fn reaches(store: &Store, id: &str, bot: &str) -> bool {
+    working(store, id).is_some_and(|c| c.bots.iter().any(|b| b == "*" || b == bot))
+}
+
+/// Whether active, non-expired app `id` may reach the threads of `bot` ([`reaches`]), or for the box of threads without
+/// a bot, may have those.
+pub fn reaches_threads(store: &Store, id: &str, bot: &BotConfig) -> bool {
+    if bot.plain { working(store, id).is_some_and(|c| c.plain_threads) } else { reaches(store, id, &bot.id) }
+}
+
+/// App `id`, unless it was disconnected or its token expired.
+fn working(store: &Store, id: &str) -> Option<Client> {
+    let now = now_ms();
+    load(store).into_iter().find(|c| c.id == id && c.revoked_at.is_none() && c.expires_at > now)
+}
+
+/// Lets in the apps `ids`, each on every bot, for a test of what their threads may do.
+#[cfg(test)]
+pub fn let_in(store: &Store, ids: &[&str], scopes: &[Scope]) {
+    let client = |id: &&str| {
+        json!({"id": id, "label": format!("App {id}"), "scopes": scopes, "bots": ["*"], "plainThreads": true,
+            "createdAt": 0, "expiresAt": i64::MAX, "tokenHash": "h"})
+    };
+    let all: Vec<Value> = ids.iter().map(client).collect();
+    store.kv_set(KV, &json!(all).to_string()).expect("saved");
 }
 
 /// `mcpClients`: every app, without its token, with its level and what it did lately.
@@ -387,6 +430,7 @@ fn by_token(store: &Store, token: &str) -> Result<Client> {
 pub fn local(store: &Store, token: Option<&str>, address: &str) -> Result<Principal> {
     let rows = rules::load(store);
     let Some(token) = token.filter(|t| !t.is_empty()) else {
+        // interface-text-ok: a sender's name, put where an app's own label goes ("Started by {name} (MCP)")
         return Ok(Principal::new(LOCAL, "a session on this computer", Sender::Session(address.to_owned()), rows));
     };
     let c = by_token(store, token)?;
@@ -407,6 +451,7 @@ pub fn cloud_app(hub: &Hub, client: &str) -> Principal {
 
 /// Cloud assistant app `client` held to `rows`.
 pub fn cloud_with(client: &str, rows: Vec<Row>) -> Principal {
+    // interface-text-ok: a sender's name, put where an app's own label goes ("Started by {name} (MCP)")
     let mut p = Principal::new(CLOUD, "Cloud assistant", Sender::Cloud(client.to_owned()), rows);
     // A digest of the whole client id: two ids alike in their first 200 characters stay apart, and no app's uuid can
     // ever equal it.

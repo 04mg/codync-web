@@ -1,3 +1,7 @@
+---
+description: Read before you plan from the roadmap, or give an issue or pull request its priority, record or owner.
+---
+
 # Roadmap, issue and PR maintenance
 
 Status: planning practice, 2026-11-13. This guide makes the [roadmap](../roadmap.md) actionable.
@@ -60,4 +64,5 @@ from its detailed plan; never mark unavailable validation as passed.
   plans and select the next milestone against the personal-first roadmap.
 
 If maintenance is automated later, define its owner, permissions, schedule and failure reporting separately.
-No routine described here authorizes skipping review gates or publishing messages to external contributors.
+No routine described here authorizes skipping review gates. Comments to external contributors follow
+[comments to authors](issue-pr-review/comments-to-authors.md).

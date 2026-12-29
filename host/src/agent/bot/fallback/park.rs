@@ -45,6 +45,19 @@ pub(crate) fn kept_step(store: &Store, base: &BotConfig) -> usize {
     store.kv_get(&on_key(&base.id)).and_then(|b| fallback::step_of(base, &b)).unwrap_or(0)
 }
 
+/// The step of its chain the bot's main session is on now; none on an agent that left the chain.
+pub(super) fn on_step(store: &Store, base: &BotConfig) -> Option<usize> {
+    store.kv_get(&on_key(&base.id)).map_or(Some(0), |on| fallback::step_of(base, &on))
+}
+
+/// Thread `was`, which no actor runs, once its chain became `now`'s: the step of `was` its main session is on (its
+/// session is that agent's) when `now` no longer has it.
+pub(crate) fn lost_step(store: &Store, was: &BotConfig, now: &BotConfig) -> Option<usize> {
+    let on = store.kv_get(&on_key(&was.id))?;
+    let step = fallback::step_of(was, &on).filter(|&step| step > 0)?;
+    fallback::step_of(now, &on).is_none().then_some(step)
+}
+
 /// Bot `base`, which no actor runs, goes back to its own agent: its next start resumes there, not on the fallback it
 /// was on (`kept_step`). Its session is the fallback's: the switch that owes the recap is the caller's (`owe_switch`).
 pub(crate) fn leave_fallback(hub: &Hub, base: &BotConfig) -> anyhow::Result<()> {
@@ -117,7 +130,9 @@ impl Actor {
         let reason = self.relay.stopped.map(|(r, _)| r);
         // On another model of its own login too, while its own model's limit is used up (`settle_model`).
         let other_model = self.cfg.model != fallback::effective(&self.base, step).model;
-        let on = (step > 0 || other_model).then(|| same.unwrap_or_else(|| AgentStep::new(&self.cfg, step, reason)));
+        // Its place as it is now: two steps of one agent on one login and model (two commands) aren't told apart above.
+        let on = (step > 0 || other_model)
+            .then(|| same.map_or_else(|| AgentStep::new(&self.cfg, step, reason), |s| AgentStep { step, ..s }));
         self.hub.set_runtime(&bot, |r| r.agent_step = on);
     }
 

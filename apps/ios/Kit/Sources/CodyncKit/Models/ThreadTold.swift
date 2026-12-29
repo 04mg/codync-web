@@ -1,0 +1,36 @@
+/// Whose words a quote in a thread is, and what became of them (the desktop's `toldLine`).
+public extension Entry {
+    /// The small line over a quote: who wrote it, the level its turn was lowered to, and that the thread hasn't read it,
+    /// in that order; empty for the host's own words (a new brief).
+    var toldLine: [String] {
+        guard let who = toldBy else { return [] }
+        return [who, data.held.flatMap(HeldLevel.init)?.fill("Held to {level} for this turn"), notRead].compactMap(\.self)
+    }
+
+    /// Who told the thread.
+    private var toldBy: String? {
+        if let from = data.fromThread { return from.source }
+        if let mcp = data.mcp { return L10n.fill(L10n.tr("From {app}"), ["app": mcp.label]) }
+        return data.relay == true ? L10n.tr("From the chat") : nil
+    }
+
+    private var notRead: String? {
+        switch data.status {
+        case "queued": L10n.tr("Queued")
+        case "failed": L10n.tr("Failed to send")
+        case "cancelled": L10n.tr("Not sent — stopped")
+        default: nil
+        }
+    }
+}
+
+public extension ThreadSender {
+    /// Which thread wrote a message. A title the host hides never shows.
+    var source: String {
+        if titleHidden == true {
+            return app.map { L10n.fill(L10n.tr("From {app}"), ["app": $0.label]) } ?? L10n.tr("From another thread")
+        }
+        guard let app else { return L10n.fill(L10n.tr("From thread {name}"), ["name": title]) }
+        return L10n.fill(L10n.tr("From {app}'s thread {name}"), ["app": app.label, "name": title])
+    }
+}

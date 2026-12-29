@@ -1,11 +1,17 @@
 plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
+    `java-test-fixtures`
 }
 
 kotlin {
     jvmToolchain(21)
-    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        // A Kotlin warning fails the build; a deprecation stays a warning, since its replacement can change behavior (README).
+        allWarningsAsErrors.set(true)
+        freeCompilerArgs.add("-Xwarning-level=DEPRECATION:warning")
+    }
 }
 
 java {
@@ -19,6 +25,10 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.bouncycastle)
     implementation(libs.zxing)
+    // The computer's side of the channel, played by the tests here and by the app's UI screenshots.
+    testFixturesImplementation(libs.coroutines.core)
+    testFixturesImplementation(libs.serialization.json)
+    testFixturesImplementation(libs.okhttp)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.mockwebserver)

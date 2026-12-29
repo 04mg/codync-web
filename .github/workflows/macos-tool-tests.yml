@@ -2,7 +2,7 @@ name: macOS tool tests
 
 # The tool tests that need macOS: the worktree seeding hook (APFS clones) and the dev leftovers cleanup (macOS
 # process listing). Release pull requests only, as every macOS job
-# (docs/guides/test-stack.md#macos-only-on-release-pull-requests).
+# (docs/guides/test-stack/ci-jobs.md#macos-only-on-release-pull-requests).
 on:
   pull_request:
     branches: [main]
@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # The tests build scratch repositories and commit in them.

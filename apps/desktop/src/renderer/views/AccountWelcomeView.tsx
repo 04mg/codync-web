@@ -1,3 +1,4 @@
+import { Action } from '../components/Primitives'
 import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { CharacterAvatar, type Mood } from '../components/Avatar'
 import { Button, Spinner } from '../components/Controls'
@@ -64,9 +65,9 @@ export function AccountWelcomeView({ onContinue }: { onContinue: () => void }) {
         <Spinner size={24} />
         <Text as="div" size="callout" tone="secondary">{tr(`Checking for a saved account…`)}</Text>
         {account.isConfigured ? null : (
-          <button className="welcome-skip" onClick={onContinue}>
+          <Action className="welcome-skip" onClick={onContinue}>
             {onThis}
-          </button>
+          </Action>
         )}
       </VStack>
     )
@@ -108,12 +109,12 @@ export function AccountWelcomeView({ onContinue }: { onContinue: () => void }) {
             <ProviderButton provider="github" kind="secondary" mark={<Icon name="github.logo" size={20} />} title="Continue with GitHub" />
           </>}
           {account.isConfigured ? (
-            <button className="welcome-continue" onClick={onContinue}>
+            <Action className="welcome-continue" onClick={onContinue}>
               <VStack as="span" align="center" gap={2}>
                 <Text size="footnote" weight="medium">{tr('Continue without an account')}</Text>
                 <Text size="caption2" tone="secondary">{tr(window.codync.runtime === 'web' ? 'Then pair your computers with a link.' : 'Phones then connect only over Wi-Fi or Tailscale.')}</Text>
               </VStack>
-            </button>
+            </Action>
           ) : (
             <Button kind="secondary" onClick={onContinue} className="welcome-button">{onThis}</Button>
           )}
@@ -122,7 +123,7 @@ export function AccountWelcomeView({ onContinue }: { onContinue: () => void }) {
           ) : !account.isConfigured ? (
             <Text as="div" size="footnote" tone="tertiary">{tr(deviceName === 'Mac' ? "Sign-in isn't configured in this build. You can still use Codync on this Mac." : "Sign-in isn't configured in this build. You can still use Codync on this computer.")}</Text>
           ) : null}
-          {account.errorMessage ? <Text as="div" size="footnote" tone="attention">{account.errorMessage}</Text> : null}
+          {account.errorMessage ? <Text as="div" size="footnote" tone="attention">{tr(account.errorMessage)}</Text> : null}
         </VStack>
       </VStack>
     </div>

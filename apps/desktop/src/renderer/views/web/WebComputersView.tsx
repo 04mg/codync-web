@@ -12,7 +12,8 @@ import type { CloudComputer } from '../../store/cloud'
 import { StoreContext, useApp } from '../../store/context'
 import { ComputerBadge } from '../ComputerBadge'
 import { CodyncVersionRow } from '../settings/CodyncVersionRow'
-import { relativeDay, SectionHeader, statusText } from '../settings/parts'
+import { SectionHeader, statusText } from '../settings/parts'
+import { relativeTime } from '../chat/chat-items'
 import { spacedCode } from '../../lib/account-copy'
 import { VoiceChatSettingsView } from '../settings/VoiceChatSettingsView'
 import { pairingSheet, useRemote } from './web-model'
@@ -37,7 +38,7 @@ export function WebComputersView() {
 
   return (
     <div className="settings-computers">
-      <VStack gap={44} className="settings-computers-content">
+      <VStack gap={40} className="settings-computers-content">
         <div>
           <SectionHeader title="Computers">
             <IconButton title="Pair a computer" icon="plus" onClick={() => pairingSheet.show()} />
@@ -131,7 +132,7 @@ function AccountComputerRow({ computer, ask }: { computer: CloudComputer; ask: A
     setError(null)
     void remote?.ask({ computerId: computer.computerId, name: computer.name, signKey: computer.signKey }).catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
   }
-  const status = computer.online ? 'Online' : computer.lastSeenAt ? `Offline · seen ${relativeDay(new Date(computer.lastSeenAt))}` : 'Offline'
+  const status = computer.online ? 'Online' : computer.lastSeenAt ? `Offline · seen ${relativeTime.day(computer.lastSeenAt)}` : 'Offline'
   return (
     <div className="settings-card settings-appear">
       <div className="settings-row">

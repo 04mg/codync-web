@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { HostClient } from '../../client/host-client'
 import { useModel } from '../../lib/observable'
 import { prefs } from '../../lib/prefs'
+import { analytics } from '../../store/analytics'
 import { useStoreRef } from '../../store/context'
 import { countVoiceUsage, micPCM16k, onDeviceUnavailableReason, transcribeOnHost, VoiceSettings, wav } from '../call/voice'
 import { configured, voiceStatus } from '../settings/voice-settings'
@@ -31,6 +32,7 @@ export function dictationPlatform(host: (() => Promise<HostClient>) | null = nul
     microphone: micPCM16k,
     transcribe: async (provider, piece) => transcribeOnHost(await client(), provider, VoiceSettings.transcribeModel(provider), wav([piece])),
     count: countVoiceUsage,
+    track: (event) => analytics.track(event),
     report,
     shortcutTap: prefs.voiceShortcutTap.get,
   }

@@ -29,6 +29,8 @@ def prompt(message):
     cwd = Path(session['cwd'])
     text = params['prompt'][0]['text']
     (cwd / 'last-prompt.txt').write_text(text)
+    # In a group the prompt has the messages before too: only the newest asks for something.
+    text = text.rsplit('<room_message', 1)[-1]
     tool = next(server for server in session['mcpServers'] if server['name'] == 'chat')
     with subprocess.Popen([tool['command'], *tool['args']], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=os.environ.copy()) as mcp:
         sequence = 0
@@ -77,6 +79,20 @@ def prompt(message):
                 '<main id="page" style="position:absolute;inset:0;overflow:auto"><button id="first" style="position:absolute;top:0">First control</button>'
                 '<p style="height:2000px">Absolute report</p></main></body></html>')
             results.append(call('publish_artifact', {'path':'absolute.html', 'title':'Absolute report'}))
+        elif 'bottom-artifact' in text:
+            # What a page has at its bottom: a button at the foot of a section as tall as the window (`height: 100%`), one
+            # at the very end of a long page, below a field, and one pinned to the window; "More", below that section,
+            # shows beside the folded message box. Each but the field counts its clicks in its name.
+            def counts(tag, name):
+                count = "this.dataset.n = +(this.dataset.n || 0) + 1; this.textContent = this.title + ' ' + this.dataset.n"
+                return f'<{tag} id="{name.split()[0].lower()}" title="{name}" onclick="{count}">{name}</{tag}>'
+            (cwd / 'bottom.html').write_text('<!doctype html><html><head><style>'
+                'html,body{height:100%;margin:0}#window{height:100%;display:flex;flex-direction:column}main{flex:1}'
+                'p{height:1600px;margin:0}button,input{width:50%;height:48px;font-size:16px}input{display:block;box-sizing:border-box}'
+                '#pinned{position:fixed;bottom:0;right:0}</style></head><body>'
+                f'<section id="window"><main>Bottom report</main><div>{counts("button", "Foot button")}</div></section>'
+                f'{counts("p", "More")}<input aria-label="Your name">{counts("button", "Last button")}{counts("button", "Pinned button")}</body></html>')
+            results.append(call('publish_artifact', {'path':'bottom.html', 'title':'Bottom report'}))
         elif 'quiet-new' in text:
             (cwd / 'report.html').write_text('<h1>Weekly report</h1>')
             results.append(call('publish_artifact', {'path':'report.html', 'title':'Weekly report', 'notify':False}))

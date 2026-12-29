@@ -1,11 +1,72 @@
 <!--
-Google Play release notes for the Android app. Write it in the change that bumps the version:
-a `## <version>` section with one `### <locale>` per Play language (zh-Hant, published as zh-TW;
-en-US), listing what Android users notice, each under 500 characters (Play's limit;
-tools/play-submit.py cuts longer notes at the last whole line). tools/play-submit.py reads the
-released version's section; a version without one gets the PRs' "What's New: Android" bullets,
-else a generic "Bug fixes and improvements" line. Delete old sections.
+Google Play release notes for the Android app. Only the release branch writes it, from the "What's
+New: Android" bullets in the merged pull requests' descriptions; a pull request into dev that
+changes a section fails (docs/guides/development.md#store-notes). A `## <version>` section has one
+`### <locale>` per Play language (zh-Hant, published as zh-TW; en-US), listing what Android users
+notice, each under Play's 500 characters. Keep what they notice most and fold small fixes into the
+last line: a release pull request with a longer one fails (tools/store_release.py).
+tools/play-submit.py reads the released version's section; a version without one gets the bullets
+as they are, else a generic "Bug fixes and improvements" line. Delete old sections.
 -->
+
+## 2.66.1
+### zh-Hant
+- 打開配對連結，或用相機 App 掃描電腦的配對碼時，現在會先詢問再配對。
+- 輸入框上方的工作膠囊現在顯示目前這一輪花的時間，不再是整個任務的時間。
+- Bot 在你的其他電腦上搜尋，結果太多時會先給出一部分並註明還有更多；複製檔案蓋過舊檔時，會保留原本的執行權限。兩者都要先更新那台電腦上的 Codync。
+- 其他小修正與穩定性改善。
+### en-US
+- Opening a pairing link or scanning a computer's code with the camera app now asks before pairing.
+- The work capsule over the message box now times what is running now, not the whole task.
+- When a bot searches another of your computers and finds too much, it gets the first results and is told there are more. Copying over a file there keeps it runnable. Update Codync on that computer first.
+- Other small fixes and stability improvements.
+
+## 2.66.0
+### zh-Hant
+- Mac 和 Windows 電腦重新開機後，要先打開電腦上的 Codync，手機才連得到；也可以在它的「設定」打開「登入時開啟」。
+- Bot 可以在你的其他電腦上工作，資料夾由你選。
+- 新增「沙盒」（測試版）：限制 Bot 能改的檔案和能連的網路。
+- 推送通知預設改成「重要」，thread 的回覆不再通知；原本選「全部」的請重新選。
+- Bot 和 thread 的每次對話收成一顆膠囊，點一下就到那一輪。
+- 群組裡 tag 好幾位會同時回答，最後一位整理；沒 tag 只有一位回答。
+- Bot 要你選擇時，選項卡也會出現在它的聊天；它還在忙時也能回答。
+- 雲端電腦可以用你的 boxd 帳號。
+- 核准卡片會列出完整指令，回答後收成一行。
+- 點 Agent 那一列就能換模型。
+- 語音輸入改成一條顯示聲波的長列。
+- 文字、通知和日期都用你選的語言。
+- 「+」選單新增「相機」。
+- 長按主助理可取消身分。
+- 「閒置時壓縮」會在你離開時摘要長對話、節省用量。
+- 修正多個閃退，減少記憶體用量，捲動更順。
+### en-US
+- After a Mac or PC restarts, open Codync on it so your phone can connect, or turn on Open at login there.
+- Bots can work on your other computers.
+- Sandbox (Beta) limits a bot's files and network.
+- Notifications default to Important. If you used All, pick it again.
+- Tag several bots in a group: they answer at once.
+- Cloud computers on boxd.
+- Approval cards show the whole command, then fold to one line.
+- Camera in the + menu.
+- Smoother scrolling, fewer crashes.
+
+## 2.64.3
+### zh-Hant
+- 備用 agent 不再限制 3 個；同一個登入可再加一次，搭配還沒用過的模型。
+- 別的 thread 或外部 App 傳來的訊息以引用顯示並寫明是誰傳的；thread 問了 Bot 的聊天時，聊天裡會留一列「訊息來自」。
+- 除了計畫 thread，任何 thread 都能詢問這台電腦上你的其他 Bot。
+- Bot 換到另一個 agent 或登入後，舊的登入卡片和「需要你」標記會消失。
+- 同一個 routine 連續的執行不論相隔多久都合併成一行並顯示次數。
+- 很多 Bot 同時處理很長的聊天時，電腦也會繼續回應。
+- 圖片還在載入時點一下，也會打開全螢幕檢視。
+### en-US
+- No limit of 3 fallbacks; add a login again with a model not yet in the list.
+- Messages from other threads or apps show as quotes naming the sender.
+- Any thread but a plan thread can ask your other bots on this computer.
+- Moving a bot to another agent clears its old sign-in card and "Needs you" badge.
+- A routine's runs in a row share one counted line.
+- Stays responsive with many bots on long chats.
+- Tapping a picture while it loads opens it.
 
 ## 2.64.0
 ### zh-Hant

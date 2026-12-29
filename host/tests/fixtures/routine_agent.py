@@ -31,6 +31,8 @@ def log(event, sid, text):
 
 
 def answer_late(answer):
+    while not pathlib.Path("open-session").exists():
+        time.sleep(0.01)  # sleep-ok: poll interval
     log("late", answer["result"]["sessionId"], "")
     send(answer)
 
@@ -72,7 +74,12 @@ def prompt(request, stop):
                 "sessionUpdate": "tool_call", "toolCallId": "act", "title": "Send the report",
                 "kind": "edit", "status": "completed"}}})
         log("failed", sid, text)
-        send({"id": request["id"], "error": {"code": -32000, "message": "transient fixture failure"}})
+        # Not ACP's -32000, which says the agent needs a sign-in.
+        send({"id": request["id"], "error": {"code": -32603, "message": "transient fixture failure"}})
+        return
+    if "SIGNED_OUT" in text and not pathlib.Path("signed-in").exists():
+        log("signed_out", sid, text)
+        send({"id": request["id"], "error": {"code": -32000, "message": "Authentication required"}})
         return
     saved = re.search(r"SAVE_PROGRESS\[([^]]+)\]", text)
     routine = re.search(r"save_progress with id (\S+) and", text)
@@ -170,7 +177,7 @@ def verify_routine_tools():
         assert len(listed) == 1 and listed[0]["name"] == "Edited through MCP"
         # A routine that isn't this bot's doesn't run: the error says to ask its bot.
         foreign = rpc("tools/call", {"name": "run_routine", "arguments": {"id": "another-bots-routine"}})
-        assert foreign.get("isError") and "message_bot" in foreign["content"][0]["text"], foreign
+        assert foreign.get("isError") and "send_message" in foreign["content"][0]["text"], foreign
         # A progress note is replaced whole; one with planted text is refused and the saved one stays.
         assert call("read_progress", {"id": identifier_value})["progress"] is None
         call("save_progress", {"id": identifier_value, "content": "Handled up to #40"})
@@ -201,12 +208,11 @@ for line in sys.stdin:
         servers = request["params"]["mcpServers"]
         answer = {"id": request["id"], "result": {"sessionId": str(uuid.uuid4())}}
         if "--slow-new" in sys.argv and not pathlib.Path("slowed").exists():
-            # The first session ever opens 4 s late (its tools starting), and is logged as it does, unless the agent
-            # is stopped first.
+            # The first session ever opens (its tools starting) only once `open-session` exists, and is logged as it
+            # does, unless the agent is stopped first.
             pathlib.Path("slowed").touch()
-            late = threading.Timer(4, answer_late, args=(answer,))
-            late.daemon = True
-            late.start()
+            log("opening", "", "")
+            threading.Thread(target=answer_late, args=(answer,), daemon=True).start()
         elif "--hang-new" not in sys.argv:  # an agent stuck starting never answers
             send(answer)
     elif method == "session/load":
